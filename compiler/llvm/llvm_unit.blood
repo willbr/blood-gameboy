@@ -132,7 +132,25 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shar
     for li in 0..input.leaves.len() {
         if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
     }
-    emit_unit_on_target(move input, target, metadata_base, mut shard_glue)?
+    // Experiment: a function in package `gb` also carries its Game Boy assembly, as IR comments.
+    let gb = sm83_rows(input)
+    let out = emit_unit_on_target(move input, target, metadata_base, mut shard_glue)?
+    if gb is .Some(text) { out.rows.push(EmitRow { kind: RowKind.Named, key: "sm83.${text.len()}.${unit_sym_count(text)}", text }) }
+    out
+}
+
+priv fn unit_sym_count(text: str) -> u64 { let n: u64 = 0; for i in 0..text.len() { n = n.wrapping_mul(31).wrapping_add(text.byte(i).to_u64()) }; n }
+
+/// `input`'s SM83 assembly, or why it has none, each line behind `;sm83 `.
+priv fn sm83_rows(input: UnitInput) -> Option<str> {
+    let sym = unit_sym_text(input.self_sym.fn_sym)
+    let parts = sym.split("$")
+    if parts.len() < 3 || !parts[1].starts_with("gb_gb.") || parts[1] == "gb_gb.main" { return .None }
+    let name = parts[1].replace("gb_gb.", "")
+    let text = try { sm83_function(input.function, input.types, name)? } catch { BodyGap { reason } => "GAP $name: $reason\n" }
+    let rows = std.text.join([";sm83 $l" for l in text.trim().lines()], "\n")
+    rows.push("\n")
+    .Some(rows)
 }
 
 /// What a unit reads of its own function once `emit_unit_on_target` has moved the body out: its
