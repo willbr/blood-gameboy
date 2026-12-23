@@ -13,10 +13,14 @@ pub const GAMEBOY_CHECKED_AS: str = "wasm32-unknown-unknown"
 pub struct GameboyReport { pub functions: u64, pub constants: u64 }
 
 /// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow, 2 for bounds and 3 for a shift count.
-priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    call ENTRY\nfinish::\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\n    jr sm83_trap\nsm83_trap_shift::\n    ld a, 3\nsm83_trap:\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\n"
+priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    xor a\n    ldh [hTrap], a\n    ldh [hRan], a\n    call ENTRY\nfinish::\n    di\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\n    jr sm83_trap\nsm83_trap_shift::\n    ld a, 3\nsm83_trap:\n    di\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\nhRan: ds 1\n"
 
-/// High RAM less `hTrap` and `hMul`.
-priv const GAMEBOY_CELLS: u64 = 124
+/// High RAM less `hTrap`, `hRan` and `hMul`.
+priv const GAMEBOY_CELLS: u64 = 123
+
+/// Sleeps until a handler has run since the last wait. `halt` with interrupts off still wakes for one,
+/// so one that comes just before it is not missed; `ei` then lets it in.
+priv const GAMEBOY_WAIT: str = "SECTION \"sm83_wait\", ROM0\nsm83_wait::\n    di\n    ldh a, [hRan]\n    or a\n    jr nz, .ran\n    halt\n    nop\n    ei\n    nop\n    jr sm83_wait\n.ran\n    xor a\n    ldh [hRan], a\n    reti\n"
 
 /// HL = A * L. H gives up a bit of A for each bit of the product that comes in below it.
 priv const GAMEBOY_MUL8: str = "SECTION \"sm83_mul8\", ROM0\nsm83_mul8::\n    push de\n    ld e, l\n    ld d, 0\n    ld h, a\n    ld l, d\nREPT 8\n    add hl, hl\n    jr nc, :+\n    add hl, de\n:\nENDR\n    pop de\n    ret\n"
@@ -33,6 +37,7 @@ priv struct GameboyLink {
     priv units: Vec<DirectFnUnit>
     /// A function's symbol to its place in `units`.
     priv by_sym: Map<str, u64>
+    priv syms: Vec<str>
     priv labels: Vec<str>
     /// How to call each function already lowered.
     priv done: Map<u64, compiler.SmCallee> = Map.new()
@@ -43,6 +48,10 @@ priv struct GameboyLink {
     priv functions: u64 = 0
     /// HRAM the functions' cells take, from $ff80.
     priv cells: u64 = 0
+    /// Where the cells of what is being lowered start.
+    priv base: u64 = 0
+    /// The C name of each interrupt's handler.
+    priv handlers: Vec<Option<str>> = Vec.filled(5, Option<str>.None)
 }
 
 /// An assembler label for symbol `@blood$<label>$<hash>`, unlike any in `taken`.
@@ -98,14 +107,55 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
         defs.insert(c.def, .Table(sym.replace("@", "")))
         l.used.insert(sym)
     }
-    let (code, how) = try { compiler.sm83_function(input.function, input.types, item, move defs)? } catch {
+    let (code, how) = try { compiler.sm83_function(input.function, input.types, item, l.base, move defs)? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
     }
     l.text.push(code)
     if how.cells > l.cells { l.cells = how.cells }
+    for (bit, name) in how.handlers {
+        if l.handlers[bit] is .Some(old) && old != name { fail EmitFault.BodyGap { item, reason: "one interrupt has two handlers, $old and $name" } }
+        l.handlers[bit] = .Some(name.clone())
+    }
     l.done.insert(at, how)
     l.functions += 1
     l.state[at] = .Done
+}
+
+/// Lowers the handlers the program turns on, and all they call, apart from its own code.
+priv fn gameboy_handlers(mut l: GameboyLink, mut taken: Set<str>) fails { EmitFault } {
+    let wanted = l.handlers.clone()
+    if !wanted.any(|h| h is .Some(_)) {
+        if l.text.contains("sm83_wait") { fail EmitFault.BodyGap { item: "entry", reason: "`gb_wait` with no interrupt handler would sleep forever" } }
+        return
+    }
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..l.units.len() {
+        let (input, _) = dev_unit_input(l.ctx, l.units[i])?
+        if input.function.export_name is .Some(name) { by_name.insert(name.clone(), i) }
+        // The program's copy keeps its label.
+        if l.state[i] is .Done { l.labels[i] = gameboy_label(l.syms[i], mut taken) }
+        l.state[i] = .New
+    }
+    l.done = Map.new()
+    l.base = l.cells
+    let from = l.text.len()
+    let roots: Vec<(u64, u64)> = []
+    for bit in 0..wanted.len() {
+        let .Some(name) = wanted[bit] else { continue }
+        let at = by_name.lookup(name) ?? fail EmitFault.BodyGap { item: name.clone(), reason: "no `@c_fn` has this name" }
+        gameboy_visit(mut l, at)?
+        roots.push((bit, at))
+    }
+    let body = l.text[from..l.text.len()].clone()
+    if body.contains("sm83_wait") || body.contains("    ei\n") { fail EmitFault.BodyGap { item: "entry", reason: "a handler may not wait for an interrupt or turn one on" } }
+    let saves_mul = body.contains("[hMul")
+    for (bit, at) in roots {
+        let how = l.done.lookup(at) ?? continue
+        let stub = try { compiler.sm83_handler(bit, how, saves_mul)? } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: l.labels[at].clone(), reason }
+        }
+        l.text.push(stub)
+    }
 }
 
 /// RGBDS source for the program `prog` starts at its `main`.
@@ -124,12 +174,13 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     let ctx = emit_direct_worker_ctx_take(mut inp.table)?
     let units: Vec<DirectFnUnit> = []
     for u in inp.fn_units.values_view() { units.push(u.clone()) }
-    let l = GameboyLink { ctx, units, by_sym: Map.new(), labels: [], state: [], consts }
+    let l = GameboyLink { ctx, units, by_sym: Map.new(), syms: [], labels: [], state: [], consts }
     let taken: Set<str> = Set.new()
     let start: Option<u64> = .None
     for i in 0..l.units.len() {
         let sym = compiler.unit_sym_text(emit_unit_syms(l.units[i].id, l.ctx.env.label_by_id)?.fn_sym)
         l.labels.push(gameboy_label(sym, mut taken))
+        l.syms.push(sym.clone())
         l.by_sym.insert(sym, i)
         l.state.push(.New)
         if l.units[i].id == entry { start = .Some(i) }
@@ -137,9 +188,11 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     let .Some(first) = start else { fail EmitFault.BodyGap { item: "entry", reason: "`main` has no unit" } }
     gameboy_visit(mut l, first)?
     let out = GAMEBOY_START.replace("ENTRY", l.labels[first])
+    gameboy_handlers(mut l, mut taken)?
     out.push(l.text)
     if l.cells > GAMEBOY_CELLS { fail EmitFault.BodyGap { item: "entry", reason: "locals outside registers need ${l.cells} bytes of high RAM, and there are $GAMEBOY_CELLS" } }
     if l.cells > 0 { out.push("SECTION \"cells\", HRAM[$$ff80]\n    ds ${l.cells}\n") }
+    if l.text.contains("sm83_wait") { out.push(GAMEBOY_WAIT) }
     if l.text.contains("sm83_mul8") { out.push(GAMEBOY_MUL8) }
     if l.text.contains("[hMul") { out.push("SECTION \"mul\", HRAM\nhMul: ds 2\n") }
     for (name, check) in [("sm83_mul16", ""), ("sm83_mul16_checked", "    jp c, sm83_trap_overflow\n")] {

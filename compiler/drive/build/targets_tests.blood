@@ -363,6 +363,33 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion and div
     }
 }
 
+test "K2 --target gameboy lowers interrupt handlers apart from main and refuses what would hang" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-gameboy-irq")?
+        defer { std.os.remove_all(dir) ?? () }
+        // `std.ffi.CFn` holds a handler's address.
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }\n" } else { "Workspace { members: [\"std\", \"app\"] }\n" })?
+        let hw = "namespace app;\npub extern service Hw {\n    fn poke(at: u16, v: u8) = \"gb_poke\";\n    fn on_vblank(run: std.ffi.CFn<fn() -> ()>) = \"gb_on_vblank\";\n    fn wait() = \"gb_wait\";\n    @c_symbol(\"app_tick\") fn tick_fn() -> std.ffi.CFn<fn() -> ()>;\n    @c_symbol(\"app_nap\") fn nap_fn() -> std.ffi.CFn<fn() -> ()>;\n}\n@c_fn(\"app_tick\") pub fn tick() needs { Hw } { mark(1u8) }\n@c_fn(\"app_nap\") pub fn nap() needs { Hw } { Hw.wait() }\nfn mark(n: u8) needs { Hw } { Hw.poke(0xc800u16, n) }\n"
+        for (body, want) in [
+            ("Hw.on_vblank(Hw.tick_fn())\n    Hw.wait()\n    mark(2u8)", ""),
+            ("Hw.on_vblank(Hw.tick_fn())\n    Hw.on_vblank(Hw.nap_fn())", "two handlers"),
+            ("Hw.on_vblank(Hw.nap_fn())", "a handler may not wait"),
+            ("Hw.wait()", "sleep forever"),
+        ] {
+            tgt_lib_app("$dir/app", ["gb_*", "app_*"], [("main.blood", "${hw}fn main() -> u8 { provide { Hw } { $body }\n    0 }\n")])?
+            let out = "$dir/a.gb"
+            let run = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "app.main", out: out.clone(), emit_ir: true, target: "gameboy" }), dir, mut lib, id)?
+            if want != "" { assert run.code == 1 && run.text.contains(want); continue }
+            assert run.code == 0 || run.text.contains("RGBDS")
+            let asm = tgt_read("$out.asm")?
+            assert asm.contains("SECTION \"interrupt 0\", ROM0[64]\n    jp sm83_interrupt_0") && asm.contains("call sm83_wait")
+            // The handler and the program each have their own copy of what both call.
+            assert asm.contains("f_app_app_mark::") && asm.contains("f_app_app_mark_2::")
+        }
+    }
+}
+
 test "K2 --dev --emit-ir prints the seed JSON and ignores link-only flags" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-ir-json")?

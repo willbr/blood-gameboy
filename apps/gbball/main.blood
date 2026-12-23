@@ -1,10 +1,15 @@
 /// A ball the d-pad moves around the Game Boy's screen.
 namespace gbball;
 
-/// Game Boy memory: video RAM, sprite RAM and the hardware registers.
+/// Game Boy memory: video RAM, sprite RAM and the hardware registers. `on_vblank` runs its handler as
+/// each frame ends, and `wait` sleeps until a handler has run.
 pub extern service Hw {
     fn peek(at: u16) -> u8 = "gb_peek";
     fn poke(at: u16, v: u8) = "gb_poke";
+    fn on_vblank(run: std.ffi.CFn<fn() -> ()>) = "gb_on_vblank";
+    fn wait() = "gb_wait";
+    @c_symbol("gbball_draw")
+    fn draw_fn() -> std.ffi.CFn<fn() -> ()>;
 }
 
 const JOYPAD: u16 = 0xff00
@@ -13,11 +18,17 @@ const LY: u16 = 0xff44
 const BGP: u16 = 0xff47
 const OBP0: u16 = 0xff48
 
+/// Where `play` leaves the ball for `draw`: y, then x.
+const BALL_AT: u16 = 0xde00
+const SPRITE: u16 = 0xfe00
+
 const BALL: [u8; 16] = [0x3cu8, 0x3c, 0x7e, 0x42, 0xff, 0x81, 0xff, 0x81, 0xff, 0x81, 0xff, 0x81, 0x7e, 0x42, 0x3c, 0x3c]
 
-fn wait_vblank() needs { Hw } {
-    while Hw.peek(LY) == 144u8 {}
-    while Hw.peek(LY) != 144u8 {}
+/// Sprite RAM can be written only between frames, which is when this runs.
+@c_fn("gbball_draw")
+pub fn draw() needs { Hw } {
+    Hw.poke(SPRITE, Hw.peek(BALL_AT))
+    Hw.poke(SPRITE + 1u16, Hw.peek(BALL_AT + 1u16))
 }
 
 fn clear(from: u16, to: u16) needs { Hw } {
@@ -44,7 +55,8 @@ fn steer(at: u8, pad: u8, more: u8, less: u8, low: u8, high: u8) -> u8 {
 }
 
 pub fn play() needs { Hw } {
-    wait_vblank()
+    // The screen may be turned off only between frames.
+    while Hw.peek(LY) != 144u8 {}
     Hw.poke(LCDC, 0u8)
     clear(0x8000u16, 0xa000u16)
     clear(0xfe00u16, 0xfea0u16)
@@ -52,17 +64,20 @@ pub fn play() needs { Hw } {
     Hw.poke(BGP, 0xe4u8)
     Hw.poke(OBP0, 0xe4u8)
     Hw.poke(0xfe02u16, 1u8)
-    Hw.poke(LCDC, 0x93u8)
     let x: u8 = 84
     let y: u8 = 84
+    Hw.poke(BALL_AT, y)
+    Hw.poke(BALL_AT + 1u16, x)
+    Hw.on_vblank(Hw.draw_fn())
+    Hw.poke(LCDC, 0x93u8)
     while true {
-        wait_vblank()
-        Hw.poke(0xfe00u16, y)
-        Hw.poke(0xfe01u16, x)
+        Hw.wait()
         Hw.poke(JOYPAD, 0x20u8)
         let pad = Hw.peek(JOYPAD)
         x = steer(x, pad, 1u8, 2u8, 8u8, 160u8)
         y = steer(y, pad, 8u8, 4u8, 16u8, 152u8)
+        Hw.poke(BALL_AT, y)
+        Hw.poke(BALL_AT + 1u16, x)
     }
 }
 

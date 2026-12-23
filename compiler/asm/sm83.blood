@@ -10,16 +10,21 @@
 /// overwrites. Cells are static, so a function that reaches itself is refused.
 ///
 /// `gb_peek` and `gb_poke`, declared in an `extern service`, are single memory accesses.
+///
+/// `gb_on_vblank` and its kin turn on an interrupt whose handler is a `@c_fn`. The handler and all it
+/// calls are lowered again, apart from the program's copies, with cells above every one of the
+/// program's: it can start between any two instructions. `gb_wait` sleeps until a handler has run.
 namespace compiler;
 
 /// `Table(def, len)` is a local that only ever holds the constant array `def`, read from ROM.
+/// `Handler` is one that holds the address of an interrupt handler, known here once it is stored.
 @derive(Copy)
-priv enum SmHome { Nowhere, Byte(u8), Pair(u8), Cell(u64), Array(u64), Pointer(u8, u64), Table(u32, u64) }
+priv enum SmHome { Nowhere, Byte(u8), Pair(u8), Cell(u64), Array(u64), Pointer(u8, u64), Table(u32, u64), Handler(Option<u64>) }
 
 /// Where a BIR register's value is. `Slot` aliases a local that is not written before the
 /// register's last use; `Acc` is A for a byte and HL for a word.
 @derive(Copy)
-priv enum SmVal { Unset, Unit, Const(u64), Slot(u32), Acc, Cell(u64), Cmp(BirBinOp, u32, u32), Fill(u64, u64), Table(u32) }
+priv enum SmVal { Unset, Unit, Const(u64), Slot(u32), Acc, Cell(u64), Cmp(BirBinOp, u32, u32), Fill(u64, u64), Table(u32), Handler(u64) }
 
 priv enum SmLine { Text(str), Label(u64), Jump(str, u64) }
 
@@ -27,8 +32,12 @@ priv enum SmLine { Text(str), Label(u64), Jump(str, u64) }
 pub enum SmDef { Function(SmCallee), Itself, Scalar(u64), Table(str) }
 
 /// What a caller needs of a lowered function: where its parameters live, which of B, C, D and E it
-/// changes, and how much HRAM it and what it calls take.
-pub struct SmCallee { priv name: str, priv params: Vec<SmHome>, priv writes: [bool; 4], pub cells: u64 }
+/// changes, where the HRAM it and what it calls take ends, and the interrupts it turns on, each with
+/// the C name of its handler.
+pub struct SmCallee { priv name: str, priv params: Vec<SmHome>, priv writes: [bool; 4], pub cells: u64, pub handlers: Vec<(u64, str)> }
+
+/// The interrupts, by their bit in IE and IF.
+priv const SM_INTERRUPTS: [str; 5] = ["gb_on_vblank", "gb_on_stat", "gb_on_timer", "gb_on_serial", "gb_on_joypad"]
 
 priv struct Sm83 {
     priv name: str
@@ -52,6 +61,9 @@ priv struct Sm83 {
     priv writes: [bool; 4]
     /// Per block, the locals read before they are written from its start.
     priv live: Vec<Vec<bool>>
+    /// The C name behind each `Handler` value.
+    priv symbols: Vec<str>
+    priv handlers: Vec<(u64, str)>
 }
 
 priv fn sm_gap(move reason: str) -> BodyGap { BodyGap { reason: "sm83: $reason" } }
@@ -261,6 +273,7 @@ fn Sm83.address_keeps_a(s: Sm83, slot: u32, index: u32, bounds: Bounds) -> bool 
 fn Sm83.load_local(mut s: Sm83, dst: u32, slot: u32) fails { BodyGap } {
     match s.homes[slot.to_u64()] {
         .Nowhere => s.set(dst, .Unit)
+        .Handler(.Some(which)) => s.set(dst, .Handler(which))
         .Byte(_) | .Pair(_) | .Cell(_) => s.set(dst, .Slot(slot))
         _ => fail sm_gap("whole array as a value")
     }
@@ -271,6 +284,11 @@ fn Sm83.store_local(mut s: Sm83, slot: u32, src: u32) fails { BodyGap } {
     let word = s.words[s.vals.len() + slot.to_u64()]
     match s.homes[slot.to_u64()] {
         .Nowhere | .Table(_, _) => ()
+        .Handler(old) => {
+            let .Handler(which) = s.val(src) else { fail sm_gap("struct local") }
+            if old is .Some(_) { fail sm_gap("a second handler in one local") }
+            s.homes[slot.to_u64()] = .Handler(.Some(which))
+        }
         .Byte(b) => {
             s.writes[b.to_u64()] = true
             match s.half(src, 0)? {
@@ -757,8 +775,35 @@ priv fn sm_live_before(op: BirOp, mut live: Vec<bool>) {
     }
 }
 
-/// One access to memory or a hardware register.
-fn Sm83.hardware(mut s: Sm83, at: u64, dst: u32, symbol: str, args: Vec<BirCallArg>) fails { BodyGap } {
+/// One access to memory or a hardware register, or an interrupt operation.
+fn Sm83.hardware(mut s: Sm83, at: u64, dst: u32, sig: CSignature, args: Vec<BirCallArg>) fails { BodyGap } {
+    let symbol = sig.symbol
+    if sig.kind is .Address {
+        s.set(dst, .Handler(s.symbols.len()))
+        s.symbols.push(symbol.clone())
+        return
+    }
+    if symbol == "gb_wait" && args.len() == 0 {
+        s.settle(at, .None, .None)
+        s.op("call sm83_wait")
+        s.set(dst, .Unit)
+        return
+    }
+    for bit in 0..SM_INTERRUPTS.len() {
+        if symbol != SM_INTERRUPTS[bit] || args.len() != 1 { continue }
+        let known: Option<u64> = match args[0] {
+            .ByValue { reg, .. } => if s.val(reg) is .Handler(h) { .Some(h) } else { .None }
+            .ByPlace { place, .. } => if s.homes[place.root.to_u64()] is .Handler(h) { h } else { .None }
+        }
+        let .Some(which) = known else { fail sm_gap("$symbol of anything but a `@c_symbol` handler") }
+        s.settle(at, .None, .None)
+        // One already asked for is from before there was a handler.
+        s.op("ld hl, $$ff0f"); s.op("res $bit, [hl]")
+        s.op("ld l, $$ff"); s.op("set $bit, [hl]"); s.op("ei")
+        s.handlers.push((bit, s.symbols[which].clone()))
+        s.set(dst, .Unit)
+        return
+    }
     let regs: Vec<u32> = []
     for a in args { match a { .ByValue { reg, .. } => regs.push(reg), _ => fail sm_gap("hardware argument") } }
     let write = symbol == "gb_poke"
@@ -789,7 +834,7 @@ fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64, at: u
             _ => fail sm_gap("constant def $def_hash")
         }
         .Call { dst, callee, args } => s.call(f, types, b, at, dst, callee, args)?
-        .CCall { dst, sig, args, .. } => s.hardware(at, dst, sig.symbol, args)?
+        .CCall { dst, sig, args, .. } => s.hardware(at, dst, sig, args)?
         .Copy { dst, src } => { let v = s.val(src); if v is .Acc { fail sm_gap("copy of a result") }; s.set(dst, v) }
         .Cast { dst, dst_ty, kind, src, .. } => {
             if kind is .IntTrunc && sm_width(types, dst_ty)? == 1 {
@@ -977,6 +1022,7 @@ fn Sm83.allocate(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, depth: Ve
             heat[i] += 1u64 << 40
             continue
         }
+        if !param && types[f.slots[i].ty.to_u64()] is .Struct { .. } { s.homes.push(.Handler(.None)); widths.push(0); continue }
         let w = sm_width(types, f.slots[i].ty)?
         if w == 8 { fail sm_gap("u64 local ${f.slots[i].name}") }
         s.homes.push(.Nowhere)
@@ -1070,11 +1116,32 @@ fn Sm83.block(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64) -> O
 
 priv fn sm_not(cond: str) -> str { match cond { "c" => "nc", "nc" => "c", "z" => "nz", _ => "z" } }
 
-/// RGBDS source for `f`, its code in ROM and its arrays in WRAM, and how to call it.
-pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str, move defs: Map<u32, SmDef>) -> (str, SmCallee) fails { BodyGap } {
+/// The code interrupt `bit` runs: `to` between saving and restoring what the interrupted code may be
+/// using. `saves_mul`: a handler multiplies words.
+pub fn sm83_handler(bit: u64, to: SmCallee, saves_mul: bool) -> str fails { BodyGap } {
+    if to.params.len() != 0 { fail sm_gap("a handler with parameters") }
+    let regs = Vec.new<str>()
+    regs.push("af")
+    regs.push("hl")
+    if to.writes[0] || to.writes[1] { regs.push("bc") }
+    if to.writes[2] || to.writes[3] { regs.push("de") }
+    let out = "SECTION \"interrupt $bit\", ROM0[${64 + bit * 8}]\n    jp sm83_interrupt_$bit\nSECTION \"sm83_interrupt_$bit\", ROM0\nsm83_interrupt_$bit::\n"
+    for r in regs { out.push("    push $r\n") }
+    if saves_mul { out.push("    ldh a, [hMul]\n    ld l, a\n    ldh a, [hMul + 1]\n    ld h, a\n    push hl\n") }
+    out.push("    call ${to.name}\n")
+    if saves_mul { out.push("    pop hl\n    ld a, l\n    ldh [hMul], a\n    ld a, h\n    ldh [hMul + 1], a\n") }
+    out.push("    ld a, 1\n    ldh [hRan], a\n")
+    for i in 0..regs.len() { out.push("    pop ${regs[regs.len() - 1 - i]}\n") }
+    out.push("    reti\n")
+    out
+}
+
+/// RGBDS source for `f`, its code in ROM and its arrays in WRAM, and how to call it. Its cells start
+/// at `base` or above.
+pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str, base: u64, move defs: Map<u32, SmDef>) -> (str, SmCallee) fails { BodyGap } {
     if f.fails is .Some(_) { fail sm_gap("a fails clause") }
     let n_regs = f.reg_types.len()
-    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), stored: Vec.filled(n_regs, false), acc: .None, cells: 0, named: 0, now: 0, skip: false, labels: 0, defs, writes: [false, false, false, false], live: [] }
+    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), stored: Vec.filled(n_regs, false), acc: .None, cells: 0, named: 0, now: 0, skip: false, labels: 0, defs, writes: [false, false, false, false], live: [], symbols: [], handlers: [] }
     for r in 0..n_regs { s.words.push(types[f.reg_types[r].to_u64()] is .Scalar { scalar: .U16 }) }
     // A register belongs to the block that defines it, except a constant, which is good anywhere.
     let owner: Vec<Option<u64>> = Vec.filled(n_regs, Option<u64>.None)
@@ -1164,7 +1231,7 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str, move de
     let where: Map<u64, u64> = Map.new()
     for i in 0..s.lines.len() { if s.lines[i] is .Label(l) { where.insert(l, i) } }
     // Above every callee's cells, so only functions never active together share theirs.
-    let frame: u64 = 0
+    let frame = base
     for d in s.defs.values_view() { if d is .Function(c) && c.cells > frame { frame = c.cells } }
     let out = if s.cells > 0 { "DEF h_$name EQU $$ff80 + $frame\n" } else { "" }
     out.push("SECTION \"$name\", ROM0\n$name::\n")
@@ -1180,5 +1247,5 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str, move de
         }
     }
     for i in 0..s.homes.len() { if s.homes[i] is .Array(len) { out.push("SECTION \"${name} $i\", WRAM0\nw_${name}_$i: ds $len\n") } }
-    (out, SmCallee { name: name.clone(), params: [s.homes[p.slot.to_u64()] for p in f.params], writes: s.writes, cells: frame + s.cells })
+    (out, SmCallee { name: name.clone(), params: [s.homes[p.slot.to_u64()] for p in f.params], writes: s.writes, cells: frame + s.cells, handlers: s.handlers.clone() })
 }

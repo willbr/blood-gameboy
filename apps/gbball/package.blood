@@ -3,5 +3,5 @@ Package {
     name: "gbball"
     src: "."
     entry: "gbball.main"
-    ffi: Ffi { symbols: ["gb_peek", "gb_poke"] }
+    ffi: Ffi { symbols: ["gb_*", "gbball_draw"] }
 }
