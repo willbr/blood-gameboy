@@ -24,6 +24,8 @@ priv struct GameboyLink {
     /// A function's symbol to its place in `units`.
     priv by_sym: Map<str, u64>
     priv labels: Vec<str>
+    /// How to call each function already lowered.
+    priv done: Map<u64, compiler.SmCallee> = Map.new()
     priv state: Vec<GameboyVisit>
     priv consts: Map<str, Vec<u8>>
     priv used: Set<str> = Set.new()
@@ -70,12 +72,11 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
     }
     let defs: Map<u32, compiler.SmDef> = Map.new()
     // A function that calls itself is not among its own callees.
-    defs.insert(input.function.def, .Function(item.clone()))
-    let callees: Vec<u64> = []
+    defs.insert(input.function.def, .Itself)
     for c in input.callees {
         if l.by_sym.lookup(compiler.unit_sym_text(c.syms.fn_sym)) is .Some(to) {
-            defs.insert(c.def, .Function(l.labels[to].clone()))
-            callees.push(to)
+            gameboy_visit(mut l, to)?
+            if l.done.lookup(to) is .Some(how) { defs.insert(c.def, .Function(how.clone())) }
         }
     }
     for c in input.consts {
@@ -85,12 +86,11 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
         defs.insert(c.def, .Table(sym.replace("@", "")))
         l.used.insert(sym)
     }
-    // Lowering first names what this subset cannot do; a callee it never reaches says less.
-    let code = try { compiler.sm83_function(input.function, input.types, item, move defs)? } catch {
+    let (code, how) = try { compiler.sm83_function(input.function, input.types, item, move defs)? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
     }
-    for to in callees { gameboy_visit(mut l, to)? }
     l.text.push(code)
+    l.done.insert(at, how)
     l.functions += 1
     l.state[at] = .Done
 }

@@ -329,7 +329,7 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion and mul
         let dir = std.os.temp_dir(sse_tmp(), "b2-gameboy")?
         defer { std.os.remove_all(dir) ?? () }
         let hw = "namespace app;\npub extern service Hw {\n    fn peek(at: u16) -> u8 = \"gb_peek\";\n    fn poke(at: u16, v: u8) = \"gb_poke\";\n}\n"
-        let ok = "const T: [u8; 3] = [7u8, 8, 9]\nfn pick(t: [u8; 3], n: u8) -> u8 { t[1] + n }\nfn main() -> u8 { provide { Hw } { Hw.poke(0xff47u16, pick(T, Hw.peek(0xff44u16))) }\n    0 }\n"
+        let ok = "const T: [u8; 3] = [7u8, 8, 9]\nfn pick(t: [u8; 3], n: u8) -> u8 { t[1] + n }\nfn take(a: u8, b: u8) -> u8 { a - b }\nfn turn(a: u8, b: u8) -> u8 { take(b, a) }\nfn main() -> u8 { provide { Hw } { Hw.poke(0xff47u16, pick(T, Hw.peek(0xff44u16)))\n    Hw.poke(0xff00u16, 32u8)\n    turn(Hw.peek(0xff00u16), 1u8) } }\n"
         let again = "fn a(n: u8) -> u8 {\n    if n == 0 { return 0 }\n    a(n - 1)\n}\nfn main() -> u8 { provide { Hw } { a(Hw.peek(0xff44u16)) } }\n"
         let times = "fn main() -> u8 { provide { Hw } { Hw.peek(0xff44u16) * 3u8 } }\n"
         for (name, body, want) in [("ok", ok, ""), ("again", again, "recursion"), ("times", times, "multiplication")] {
@@ -347,6 +347,10 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion and mul
             let asm = tgt_read("$root/a.gb.asm")?
             assert asm.contains("call f_app_app_pick") && asm.contains("db 7, 8, 9")
             assert asm.contains("ldh a, [65348]") && asm.contains("jp c, sm83_trap_overflow")
+            // A hardware register is read even right after it is written.
+            assert asm.contains("ldh [65280], a\n    ldh a, [65280]")
+            // Arguments swap registers, and a call before a return becomes a jump.
+            assert asm.contains("jp f_app_app_take") && !asm.contains("push")
         }
     }
 }
