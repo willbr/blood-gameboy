@@ -1,22 +1,30 @@
 /// Experimental BIR -> SM83 (Game Boy) lowering, written as RGBDS assembly.
 ///
-/// One function at a time: `u8`/`u16` locals, fixed `[u8; N]` arrays, loops and compares. Locals
+/// One function at a time: `u8`/`u16` locals, fixed `[u8; N]` arrays, loops, compares and calls. Locals
 /// live in BC and DE, most used first, then in HRAM; A and HL are scratch. A `u64` exists only as
 /// a zero-extended `u8`/`u16` used as an index. Anything else is a `BodyGap`, never wrong code.
 ///
-/// Calling convention: at most one parameter, a borrowed array, whose address arrives in HL. A
-/// `u8` returns in A and a `u16` in HL. Every register is clobbered.
+/// Calling convention: parameter `i` arrives in the callee's own HRAM cell `h_<name> + 2i`, except
+/// a borrowed array, at most one, whose address arrives in HL. A `u8` returns in A and a `u16` in
+/// HL. Every register is clobbered, so a caller saves the pairs it uses. Cells are static, so a
+/// recursive program is wrong: whoever links the functions must refuse a call cycle.
+///
+/// `gb_peek` and `gb_poke`, declared in an `extern service`, are single memory accesses.
 namespace compiler;
 
+/// `Table(def, len)` is a local that only ever holds the constant array `def`, read from ROM.
 @derive(Copy)
-priv enum SmHome { Nowhere, Byte(u8), Pair(u8), Cell(u64), Array(u64), Pointer(u8, u64) }
+priv enum SmHome { Nowhere, Byte(u8), Pair(u8), Cell(u64), Array(u64), Pointer(u8, u64), Table(u32, u64) }
 
 /// Where a BIR register's value is. `Slot` aliases a local that is not written before the
 /// register's last use; `Acc` is A for a byte and HL for a word.
 @derive(Copy)
-priv enum SmVal { Unset, Unit, Const(u64), Slot(u32), Acc, Cell(u64), Cmp(BirBinOp, u32, u32), Fill(u64, u64) }
+priv enum SmVal { Unset, Unit, Const(u64), Slot(u32), Acc, Cell(u64), Cmp(BirBinOp, u32, u32), Fill(u64, u64), Table(u32) }
 
 priv enum SmLine { Text(str), Label(u64), Jump(str, u64) }
+
+/// What a unit knows of a definition it refers to.
+pub enum SmDef { Function(str), Scalar(u64), Table(str) }
 
 priv struct Sm83 {
     priv name: str
@@ -25,16 +33,20 @@ priv struct Sm83 {
     priv words: Vec<bool>
     priv vals: Vec<SmVal>
     priv last: Vec<u64>
+    /// Read by something other than its block's branch.
+    priv stored: Vec<bool>
     priv acc: Option<u32>
     priv cells: u64
     priv skip: bool
+    priv labels: u64
+    priv defs: Map<u32, SmDef>
 }
 
 priv fn sm_gap(move reason: str) -> BodyGap { BodyGap { reason: "sm83: $reason" } }
 
 priv fn sm_byte_name(r: u8) -> str { match r { 0 => "b", 1 => "c", 2 => "d", _ => "e" } }
 priv fn sm_pair_name(p: u8) -> str { if p == 0 { "bc" } else { "de" } }
-priv fn sm_cell(at: u64) -> str { "[hSm83 + $at]" }
+fn Sm83.at(s: Sm83, cell: u64) -> str { "h_${s.name} + $cell" }
 
 /// The bytes a scalar type takes here: 0 for unit, 1, 2, or 8 for a `u64` that must be an index.
 priv fn sm_width(types: Vec<BirTypeNode>, ty: u32) -> u64 fails { BodyGap } {
@@ -75,9 +87,9 @@ fn Sm83.settle(mut s: Sm83, at: u64, a: Option<u32>, b: Option<u32>) {
     if end < at || (read && end == at) { return }
     let cell = s.new_cell()
     if s.words[r.to_u64()] {
-        s.op("ld a, l"); s.op("ldh ${sm_cell(cell)}, a")
-        s.op("ld a, h"); s.op("ldh ${sm_cell(cell + 1)}, a")
-    } else { s.op("ldh ${sm_cell(cell)}, a") }
+        s.op("ld a, l"); { let m = s.at(cell); s.op("ldh [$m], a") }
+        s.op("ld a, h"); { let m = s.at(cell + 1); s.op("ldh [$m], a") }
+    } else { { let m = s.at(cell); s.op("ldh [$m], a") } }
     s.set(r, .Cell(cell))
     s.acc = .None
 }
@@ -111,7 +123,7 @@ fn Sm83.cell_of(s: Sm83, r: u32) -> u64 fails { BodyGap } {
 fn Sm83.to_a(mut s: Sm83, r: u32, half: u64) fails { BodyGap } {
     match s.half(r, half)? {
         .Some(t) => if t == "0" && half == 0 { s.op("xor a") } else if t != "a" { s.op("ld a, $t") }
-        .None => { let c = s.cell_of(r)?; s.op("ldh a, ${sm_cell(c + half)}") }
+        .None => { let c = s.cell_of(r)?; { let m = s.at(c + half); s.op("ldh a, [$m]") } }
     }
 }
 
@@ -148,16 +160,35 @@ fn Sm83.pair_of(s: Sm83, r: u32) -> Option<u8> {
 fn Sm83.alu(mut s: Sm83, r: u32) -> str fails { BodyGap } {
     match s.half(r, 0)? {
         .Some(t) => t
-        .None => { let c = s.cell_of(r)?; s.op("ld hl, hSm83 + $c"); "[hl]" }
+        .None => { let c = s.cell_of(r)?; let m = s.at(c); s.op("ld hl, $m"); "[hl]" }
     }
+}
+
+fn Sm83.sets_z(s: Sm83) -> bool {
+    s.lines.len() > 0 && s.lines[s.lines.len() - 1] is .Text(t) && (t.starts_with("and ") || t.starts_with("or ") || t.starts_with("xor "))
 }
 
 fn Sm83.trap_if(mut s: Sm83, cond: str, kind: str) { s.op("jp $cond, sm83_trap_$kind") }
 
+/// The label of the array `slot` holds.
+fn Sm83.base(s: Sm83, slot: u32) -> str fails { BodyGap } {
+    match s.homes[slot.to_u64()] {
+        .Array(_) => "w_${s.name}_$slot"
+        .Table(def, _) => s.table(def)?
+        _ => fail sm_gap("not an array with a label")
+    }
+}
+
+fn Sm83.table(s: Sm83, def: u32) -> str fails { BodyGap } {
+    match s.defs.lookup(def) { .Some(.Table(label)) => label, _ => fail sm_gap("constant without bytes") }
+}
+
+fn Sm83.label(mut s: Sm83) -> u64 { s.labels += 1; 100000 + s.labels }
+
 /// HL = the address of `slot[index]`, checked first unless proved. Keeps A when `keeps_a`.
 fn Sm83.address(mut s: Sm83, slot: u32, index: u32, bounds: Bounds) fails { BodyGap } {
     let home = s.homes[slot.to_u64()]
-    let len = match home { .Array(n) => n, .Pointer(_, n) => n, _ => fail sm_gap("index into a non-array") }
+    let len = match home { .Array(n) | .Table(_, n) | .Pointer(_, n) => n, _ => fail sm_gap("index into a non-array") }
     if s.val(index) is .Const(k) {
         if k >= len { fail sm_gap("constant index out of range") }
     } else if !(bounds is .Proved) {
@@ -170,8 +201,8 @@ fn Sm83.address(mut s: Sm83, slot: u32, index: u32, bounds: Bounds) fails { Body
         }
     }
     match home {
-        .Array(_) => {
-            let base = "w_${s.name}_$slot"
+        .Array(_) | .Table(_, _) => {
+            let base = s.base(slot)?
             if s.val(index) is .Const(k) { s.op("ld hl, $base + $k") }
             else if s.pair_of(index) is .Some(p) { s.op("ld hl, $base"); s.op("add hl, ${sm_pair_name(p)}") }
             else {
@@ -188,7 +219,7 @@ fn Sm83.address(mut s: Sm83, slot: u32, index: u32, bounds: Bounds) fails { Body
 fn Sm83.address_keeps_a(s: Sm83, slot: u32, index: u32, bounds: Bounds) -> bool {
     if s.val(index) is .Const(_) { return true }
     if !(bounds is .Proved) { return false }
-    if s.homes[slot.to_u64()] is .Array(_) { return s.pair_of(index) is .Some(_) }
+    if s.homes[slot.to_u64()] is .Array(_) | .Table(_, _) { return s.pair_of(index) is .Some(_) }
     if s.val(index) is .Slot(i) { return !(s.homes[i.to_u64()] is .Cell(_)) }
     false
 }
@@ -205,7 +236,7 @@ fn Sm83.store_local(mut s: Sm83, slot: u32, src: u32) fails { BodyGap } {
     if s.val(src) is .Slot(from) && from == slot { return }
     let word = s.words[s.vals.len() + slot.to_u64()]
     match s.homes[slot.to_u64()] {
-        .Nowhere => ()
+        .Nowhere | .Table(_, _) => ()
         .Byte(b) => match s.half(src, 0)? {
             .Some(t) => s.op("ld ${sm_byte_name(b)}, $t")
             .None => { s.to_a(src, 0)?; s.op("ld ${sm_byte_name(b)}, a") }
@@ -223,7 +254,7 @@ fn Sm83.store_local(mut s: Sm83, slot: u32, src: u32) fails { BodyGap } {
         .Cell(c) => {
             for half in 0..(if word { 2u64 } else { 1u64 }) {
                 s.to_a(src, half)?
-                s.op("ldh ${sm_cell(c + half)}, a")
+                { let m = s.at(c + half); s.op("ldh [$m], a") }
             }
         }
         _ => fail sm_gap("store to a whole array")
@@ -315,6 +346,15 @@ fn Sm83.binary(mut s: Sm83, dst: u32, width: u64, op: BirBinOp, lhs: u32, rhs: u
     s.produce(dst)
 }
 
+/// Z when two words are equal: HL holds their difference's bits.
+fn Sm83.same_word(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { BodyGap } {
+    let (l, r) = if s.val(lhs) is .Const(_) || s.val(rhs) is .Acc { (rhs, lhs) } else { (lhs, rhs) }
+    s.to_hl(l)?
+    s.to_a(r, 0)?; s.op("xor l"); s.op("ld l, a")
+    s.to_a(r, 1)?; s.op("xor h"); s.op("or l")
+    if op is .Eq { "z" } else { "nz" }
+}
+
 /// Sets flags for `lhs op rhs` and answers the condition that holds when it is true.
 fn Sm83.compare(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { BodyGap } {
     let word = s.is_word(lhs) || s.is_word(rhs)
@@ -329,7 +369,7 @@ fn Sm83.compare(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { Bo
         if o is .Le | .Gt { fail sm_gap("compare against a result on the right") }
     }
     if word {
-        if o is .Eq | .Ne { fail sm_gap("word equality") }
+        if o is .Eq | .Ne { return s.same_word(o, l, r)? }
         for half in 0..2 {
             let t: Option<str> = match s.val(r) {
                 .Const(k) => .Some("${((k + bump) >> (half * 8).to_u32()) & 255}")
@@ -340,6 +380,8 @@ fn Sm83.compare(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { Bo
             s.op("${if half == 0 { "sub" } else { "sbc a," }} $text")
         }
     } else {
+        // `and`, `or` and `xor` leave Z right for a compare with 0.
+        if o is .Eq | .Ne && s.val(r) is .Const(0) && s.val(l) is .Acc && s.sets_z() { return if o is .Eq { "z" } else { "nz" } }
         s.to_a(l, 0)?
         if s.val(r) is .Const(k) { s.op(if k + bump == 0 { "or a" } else { "cp ${k + bump}" }) }
         else { let t = s.alu(r)?; s.op("cp $t") }
@@ -347,9 +389,109 @@ fn Sm83.compare(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { Bo
     match o { .Lt => "c", .Ge => "nc", .Eq => "z", .Ne => "nz", _ => fail sm_gap("comparison") }
 }
 
+fn Sm83.call(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, at: u64, dst: u32, callee: u32, args: Vec<BirCallArg>) fails { BodyGap } {
+    let .Some(.Function(name)) = s.defs.lookup(callee) else { fail sm_gap("call out of the package") }
+    if name == s.name { fail sm_gap("recursion") }
+    let pending: Option<u64> = .None
+    let array: Option<u64> = .None
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg, .. } => {
+                if s.val(reg) is .Table(_) { array = .Some(i) }
+                else if s.val(reg) is .Acc && s.last[reg.to_u64()] == at { pending = .Some(i) }
+            }
+            .ByPlace { place, convention } => {
+                if place.projections.len() != 0 || !(convention is .Read) { fail sm_gap("argument place") }
+                if s.homes[place.root.to_u64()] is .Array(_) | .Pointer(_, _) | .Table(_, _) { array = .Some(i) }
+            }
+        }
+    }
+    // A result still in A or HL is stored before anything can overwrite it.
+    if pending is .Some(i) { s.pass(types, f, name, i, args[i])? } else { s.settle(at, .None, .None) }
+    for i in 0..args.len() {
+        if pending is .Some(p) && p == i || array is .Some(a) && a == i { continue }
+        s.pass(types, f, name, i, args[i])?
+    }
+    if array is .Some(i) {
+        for k in 0..args.len() { if k != i && s.is_array_arg(args[k]) { fail sm_gap("two array arguments") } }
+        match args[i] {
+            .ByValue { reg, .. } => if s.val(reg) is .Table(def) { let l = s.table(def)?; s.op("ld hl, $l") }
+            .ByPlace { place, .. } => match s.homes[place.root.to_u64()] {
+                .Pointer(p, _) => { s.op("ld h, ${sm_byte_name(p * 2)}"); s.op("ld l, ${sm_byte_name(p * 2 + 1)}") }
+                _ => { let l = s.base(place.root)?; s.op("ld hl, $l") }
+            }
+        }
+    }
+    let used: [bool; 2] = [false, false]
+    for h in s.homes { match h { .Byte(b) => used[(b / 2).to_u64()] = true, .Pair(p) | .Pointer(p, _) => used[p.to_u64()] = true, _ => () } }
+    if used[0] { s.op("push bc") }
+    if used[1] { s.op("push de") }
+    s.op("call $name")
+    if used[1] { s.op("pop de") }
+    if used[0] { s.op("pop bc") }
+    if sm_width(types, f.reg_types[dst.to_u64()])? == 0 { s.set(dst, .Unit) } else { s.produce(dst) }
+}
+
+fn Sm83.is_array_arg(s: Sm83, arg: BirCallArg) -> bool {
+    match arg {
+        .ByValue { reg, .. } => s.val(reg) is .Table(_)
+        .ByPlace { place, .. } => s.homes[place.root.to_u64()] is .Array(_) | .Pointer(_, _) | .Table(_, _)
+    }
+}
+
+/// Stores scalar argument `i` in its cell of `callee`.
+fn Sm83.pass(mut s: Sm83, types: Vec<BirTypeNode>, f: BirFunction, callee: str, i: u64, arg: BirCallArg) fails { BodyGap } {
+    let (word, reg, slot) = match arg {
+        .ByValue { reg, .. } => (sm_width(types, f.reg_types[reg.to_u64()])?, Option<u32>.Some(reg), Option<u32>.None)
+        .ByPlace { place, .. } => (sm_width(types, f.slots[place.root.to_u64()].ty)?, Option<u32>.None, Option<u32>.Some(place.root))
+    }
+    if word > 2 { fail sm_gap("64-bit argument") }
+    for half in 0..word {
+        if reg is .Some(r) { s.to_a(r, half)? }
+        else if slot is .Some(x) {
+            match s.homes[x.to_u64()] {
+                .Byte(b) => s.op("ld a, ${sm_byte_name(b)}")
+                .Pair(p) => s.op("ld a, ${sm_byte_name(p * 2 + 1 - half.to_u8())}")
+                .Cell(c) => { let m = s.at(c + half); s.op("ldh a, [$m]") }
+                _ => fail sm_gap("argument local")
+            }
+        }
+        s.op("ldh [h_$callee + ${i * 2 + half}], a")
+    }
+}
+
+/// One access to memory or a hardware register.
+fn Sm83.hardware(mut s: Sm83, at: u64, dst: u32, symbol: str, args: Vec<BirCallArg>) fails { BodyGap } {
+    let regs: Vec<u32> = []
+    for a in args { match a { .ByValue { reg, .. } => regs.push(reg), _ => fail sm_gap("hardware argument") } }
+    let write = symbol == "gb_poke"
+    if !(write && regs.len() == 2 || symbol == "gb_peek" && regs.len() == 1) { fail sm_gap("C function $symbol") }
+    let addr = regs[0]
+    s.settle(at, .Some(addr), if write { .Some(regs[1]) } else { .None })
+    let mem = "[hl]"
+    let fixed = false
+    if s.val(addr) is .Const(k) { fixed = true; mem = "[$k]" }
+    else {
+        if write && s.val(regs[1]) is .Acc && s.pair_of(addr) is .None { let c = s.new_cell(); let m = s.at(c); s.op("ldh [$m], a"); s.set(regs[1], .Cell(c)); s.acc = .None }
+        s.to_hl(addr)?
+    }
+    let load = if fixed && s.val(addr) is .Const(k) && k >= 0xff00 { "ldh" } else { "ld" }
+    if !write { s.op("$load a, $mem"); s.produce(dst); return }
+    if !fixed && s.half(regs[1], 0)? is .Some(t) { s.op("ld [hl], $t") }
+    else { s.to_a(regs[1], 0)?; s.op("$load $mem, a") }
+    s.set(dst, .Unit)
+}
+
 fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, insts: Vec<BirInst>, at: u64) fails { BodyGap } {
     match insts[at].op {
         .Const { .. } => ()
+        .LoadConstDef { dst, def_hash } => match s.defs.lookup(def_hash) {
+            .Some(.Scalar(bits)) => s.set(dst, .Const(bits))
+            .Some(.Table(_)) => s.set(dst, .Table(def_hash))
+            _ => fail sm_gap("constant def $def_hash")
+        }
+        .Call { dst, callee, args } => s.call(f, types, at, dst, callee, args)?
+        .CCall { dst, sig, args, .. } => s.hardware(at, dst, sig.symbol, args)?
         .Copy { dst, src } => { let v = s.val(src); if v is .Acc { fail sm_gap("copy of a result") }; s.set(dst, v) }
         .Cast { dst, kind, src, .. } => {
             if !(kind is .IntExtendUnsigned) { fail sm_gap("cast") }
@@ -383,7 +525,7 @@ fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, insts: Vec<Bi
                     s.op("ld hl, w_${s.name}_${place.root}")
                     s.op("ld bc, ${(loops << 8) | (len & 255)}")
                     s.op(if byte == 0 { "xor a" } else { "ld a, $byte" })
-                    let l = s.lines.len() + 100000
+                    let l = s.label()
                     s.lines.push(.Label(l))
                     s.op("ld [hl+], a"); s.op("dec c"); s.lines.push(.Jump("nz", l))
                     s.op("dec b"); s.lines.push(.Jump("nz", l))
@@ -400,7 +542,7 @@ fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, insts: Vec<Bi
             s.settle(at, .Some(src), .Some(index))
             if s.val(src) is .Acc && !s.address_keeps_a(place.root, index, bounds) {
                 let c = s.new_cell()
-                s.op("ldh ${sm_cell(c)}, a")
+                { let m = s.at(c); s.op("ldh [$m], a") }
                 s.set(src, .Cell(c))
             }
             s.address(place.root, index, bounds)?
@@ -415,7 +557,14 @@ fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, insts: Vec<Bi
         }
         .Binary { dst, operand_ty, op, lhs, rhs } => {
             if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
-                if s.last[dst.to_u64()] != insts.len() { fail sm_gap("comparison used as a value") }
+                if s.last[dst.to_u64()] != insts.len() || s.stored[dst.to_u64()] {
+                    s.settle(at, .Some(lhs), .Some(rhs))
+                    let cond = s.compare(op, lhs, rhs)?
+                    let done = s.label()
+                    s.op("ld a, 1"); s.lines.push(.Jump(cond, done)); s.op("xor a"); s.lines.push(.Label(done))
+                    s.produce(dst)
+                    return
+                }
                 // Its operands are read by the branch, so a result one of them holds stays in A or HL.
                 if s.acc is .Some(x) && x != lhs && x != rhs { s.settle(at, .None, .None) }
                 s.set(dst, .Cmp(op, lhs, rhs))
@@ -474,6 +623,24 @@ priv fn sm_loop_depth(f: BirFunction) -> (Vec<u64>, Vec<bool>) fails { BodyGap }
     (depth, header)
 }
 
+/// The constant array every store to `slot` puts there, when nothing writes one of its elements.
+priv fn sm_only_table(f: BirFunction, slot: u64) -> Option<u32> {
+    let found: Option<u32> = .None
+    for b in f.blocks {
+        for i in 0..b.insts.len() {
+            let .StorePlace { place, src } = b.insts[i].op else { continue }
+            if place.root.to_u64() != slot { continue }
+            if place.projections.len() != 0 { return .None }
+            let from: Option<u32> = .None
+            for k in 0..i { if b.insts[k].op is .LoadConstDef { dst, def_hash } && dst == src { from = .Some(def_hash) } }
+            let .Some(def) = from else { return .None }
+            if found is .Some(old) && old != def { return .None }
+            found = .Some(def)
+        }
+    }
+    found
+}
+
 /// Gives BC and DE to the locals used most, counting a use in a loop eight times over.
 fn Sm83.allocate(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, depth: Vec<u64>) fails { BodyGap } {
     let n = f.slots.len()
@@ -490,15 +657,23 @@ fn Sm83.allocate(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, depth: Ve
         }
     }
     let widths: Vec<u64> = []
+    // A parameter without a register stays in the cell it arrived in.
+    let arrives: Vec<Option<u64>> = Vec.filled(n, Option<u64>.None)
+    for p in 0..f.params.len() { arrives[f.params[p].slot.to_u64()] = .Some(p * 2) }
+    s.cells = f.params.len() * 2
     for i in 0..n {
         let param = f.slots[i].kind is .ParamBorrow | .ParamValue | .ParamInout | .ParamSink
         if sm_array_len(types, f.slots[i].ty) is .Some(len) {
-            if !param { s.homes.push(.Array(len)); widths.push(0); continue }
+            if !param {
+                let table = sm_only_table(f, i)
+                s.homes.push(match table { .Some(def) => .Table(def, len), .None => .Array(len) })
+                widths.push(0)
+                continue
+            }
             s.homes.push(.Pointer(9, len)); widths.push(2)
             heat[i] += 1u64 << 40
             continue
         }
-        if param { fail sm_gap("scalar parameter") }
         let w = sm_width(types, f.slots[i].ty)?
         if w == 8 { fail sm_gap("u64 local ${f.slots[i].name}") }
         s.homes.push(.Nowhere)
@@ -521,13 +696,13 @@ fn Sm83.allocate(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, depth: Ve
                 let .Some(p) = pair else { fail sm_gap("too many array parameters") }
                 s.homes[i] = .Pointer(p.to_u8(), len)
             } else if pair is .Some(p) { s.homes[i] = .Pair(p.to_u8()) }
-            else { s.homes[i] = .Cell(s.new_cell()) }
+            else { s.homes[i] = .Cell(arrives[i] ?? s.new_cell()) }
             if pair is .Some(p) { free[p * 2] = false; free[p * 2 + 1] = false }
         } else {
             // A half-used pair first, so a later word can still have a whole one.
             let byte: Option<u64> = .None
             for k in 0..4 { if free[k] && (byte is .None || !free[k ^ 1]) { if byte is .Some(o) && !free[o ^ 1] { continue }; byte = .Some(k) } }
-            if byte is .Some(k) { free[k] = false; s.homes[i] = .Byte(k.to_u8()) } else { s.homes[i] = .Cell(s.new_cell()) }
+            if byte is .Some(k) { free[k] = false; s.homes[i] = .Byte(k.to_u8()) } else { s.homes[i] = .Cell(arrives[i] ?? s.new_cell()) }
         }
     }
 }
@@ -569,7 +744,8 @@ fn Sm83.block(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64) -> O
                 }
                 .Some(s.compare(op, l, r)?)
             }
-            _ => fail sm_gap("branch on a stored bool")
+            .Const(k) => .Some(if k != 0 { "always" } else { "never" })
+            _ => { s.to_a(cond, 0)?; if !s.sets_z() { s.op("or a") }; .Some("nz") }
         }
         .Return { value, .. } => {
             let w = sm_width(types, f.return_type)?
@@ -588,11 +764,10 @@ fn Sm83.block(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64) -> O
 priv fn sm_not(cond: str) -> str { match cond { "c" => "nc", "nc" => "c", "z" => "nz", _ => "z" } }
 
 /// RGBDS source for `f`: its code in ROM and its arrays in WRAM.
-pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str) -> str fails { BodyGap } {
-    if f.params.len() > 1 { fail sm_gap("more than one parameter") }
+pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str, move defs: Map<u32, SmDef>) -> str fails { BodyGap } {
     if f.fails is .Some(_) { fail sm_gap("a fails clause") }
     let n_regs = f.reg_types.len()
-    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), acc: .None, cells: 0, skip: false }
+    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), stored: Vec.filled(n_regs, false), acc: .None, cells: 0, skip: false, labels: 0, defs }
     for r in 0..n_regs { s.words.push(types[f.reg_types[r].to_u64()] is .Scalar { scalar: .U16 }) }
     // A register belongs to the block that defines it, except a constant, which is good anywhere.
     let owner: Vec<Option<u64>> = Vec.filled(n_regs, Option<u64>.None)
@@ -605,6 +780,7 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str) -> str 
             }
             let ids = local_operands(insts[i].op)
             for r in ids.reads {
+                s.stored[r.to_u64()] = true
                 if owner[r.to_u64()] is .Some(home) && home != b { fail sm_gap("r$r crosses blocks") }
                 s.last[r.to_u64()] = i
             }
@@ -612,15 +788,26 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str) -> str 
         }
         let read: Option<u32> = match f.blocks[b].term { .Branch { cond, .. } => .Some(cond), .Return { value, .. } => .Some(value), _ => .None }
         if read is .Some(r) {
-            if owner[r.to_u64()] is .Some(home) && home != b { fail sm_gap("r$r crosses blocks") }
+            if owner[r.to_u64()] is .Some(home) { if home != b { fail sm_gap("r$r crosses blocks") } }
             s.last[r.to_u64()] = insts.len()
             // The branch reads what its comparison read.
-            for i in insts { if i.op is .Binary { dst, lhs, rhs, .. } && dst == r && f.blocks[b].term is .Branch { .. } { s.last[lhs.to_u64()] = insts.len(); s.last[rhs.to_u64()] = insts.len() } }
+            if f.blocks[b].term is .Branch { .. } {
+                for i in insts {
+                    if i.op is .Binary { dst, lhs, rhs, .. } { if dst == r { s.last[lhs.to_u64()] = insts.len(); s.last[rhs.to_u64()] = insts.len() } }
+                }
+            }
         }
     }
     let (depth, header) = sm_loop_depth(f)?
     s.allocate(f, types, depth)?
     for h in s.homes { if h is .Pointer(p, _) { s.lines.push(.Text("ld ${sm_byte_name(p * 2)}, h")); s.lines.push(.Text("ld ${sm_byte_name(p * 2 + 1)}, l")) } }
+    for p in 0..f.params.len() {
+        match s.homes[f.params[p].slot.to_u64()] {
+            .Byte(b) => { let m = s.at(p * 2); s.op("ldh a, [$m]"); s.op("ld ${sm_byte_name(b)}, a") }
+            .Pair(q) => for half in 0..2 { let m = s.at(p * 2 + half); s.op("ldh a, [$m]"); s.op("ld ${sm_byte_name(q * 2 + 1 - half.to_u8())}, a") }
+            _ => ()
+        }
+    }
     let placed: Vec<bool> = Vec.filled(f.blocks.len(), false)
     let todo: Vec<u64> = [0]
     while todo.len() > 0 {
@@ -678,5 +865,6 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, name: str) -> str 
         }
     }
     for i in 0..s.homes.len() { if s.homes[i] is .Array(len) { out.push("SECTION \"${name} $i\", WRAM0\nw_${name}_$i: ds $len\n") } }
+    if s.cells > 0 { out.push("SECTION \"$name cells\", HRAM\nh_$name: ds ${s.cells}\n") }
     out
 }

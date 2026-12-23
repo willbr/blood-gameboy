@@ -141,13 +141,24 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shar
 
 priv fn unit_sym_count(text: str) -> u64 { let n: u64 = 0; for i in 0..text.len() { n = n.wrapping_mul(31).wrapping_add(text.byte(i).to_u64()) }; n }
 
+/// The part of a symbol `@blood$gb_gb.<name>$<hash>` that names a `gb` function.
+priv fn sm83_name(sym: UnitSym) -> Option<str> {
+    let parts = unit_sym_text(sym).split("$")
+    if parts.len() < 3 || !parts[1].starts_with("gb_gb.") { return .None }
+    .Some(parts[1].replace("gb_gb.", ""))
+}
+
 /// `input`'s SM83 assembly, or why it has none, each line behind `;sm83 `.
 priv fn sm83_rows(input: UnitInput) -> Option<str> {
-    let sym = unit_sym_text(input.self_sym.fn_sym)
-    let parts = sym.split("$")
-    if parts.len() < 3 || !parts[1].starts_with("gb_gb.") || parts[1] == "gb_gb.main" { return .None }
-    let name = parts[1].replace("gb_gb.", "")
-    let text = try { sm83_function(input.function, input.types, name)? } catch { BodyGap { reason } => "GAP $name: $reason\n" }
+    let name = sm83_name(input.self_sym.fn_sym) ?? return .None
+    if name == "main" { return .None }
+    let defs: Map<u32, SmDef> = Map.new()
+    for c in input.callees { if sm83_name(c.syms.fn_sym) is .Some(callee) { defs.insert(c.def, .Function(callee)) } }
+    for c in input.consts {
+        if c.static_scalar is .Some(bits) { defs.insert(c.def, .Scalar(bits)) }
+        else { defs.insert(c.def, .Table(unit_sym_text(c.const_sym).replace("@", ""))) }
+    }
+    let text = try { sm83_function(input.function, input.types, name, move defs)? } catch { BodyGap { reason } => "GAP $name: $reason\n" }
     let rows = std.text.join([";sm83 $l" for l in text.trim().lines()], "\n")
     rows.push("\n")
     .Some(rows)
