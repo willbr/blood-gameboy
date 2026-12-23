@@ -586,7 +586,16 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     // `--rt-prefix NAME` renames the library's five host hooks (`NAME_thread_enter` ...),
                     // so two Blood libraries can share one process; only a library link has them.
                     let rt_prefix: str = split.values.lookup("--rt-prefix") ?? ""
-                    let emit_ir = split.switches.contains("--emit-ir") || emit_val_ir
+                    let gameboy = target.trim() == blood.emit.GAMEBOY_TARGET
+                    if gameboy {
+                        target = blood.emit.GAMEBOY_TARGET
+                        if emit_val_ir || split.switches.contains("--emit-ir") || mode_flags.len() > 0u64 || has_dylib || has_cdylib || has_staticlib || lto is .Some || pgo is .Some || opt is .Some || dev_mode || strip_blame || symbols || sanitizer.is_enabled() || split.values.lookup("--state-type") is .Some {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--target", want: "--target gameboy builds one kind of ROM and takes no other build option", refusal: true }
+                        }
+                        if out == "" { fail CliError.BadOperand { verb: verb.clone(), arg: "--target", want: "--target gameboy requires -o OUT.gb", refusal: true } }
+                    }
+                    // A ROM is lowered from the closed program that `--emit-ir` exports.
+                    let emit_ir = split.switches.contains("--emit-ir") || emit_val_ir || gameboy
                     if split.values.lookup("--rt-prefix") is Option.Some {
                         if !(has_cdylib || has_staticlib) { fail CliError.BadOperand { verb: verb.clone(), arg: "--rt-prefix", want: "--rt-prefix requires --cdylib or --staticlib", refusal: true } }
                         if emit_ir { fail CliError.BadOperand { verb: verb.clone(), arg: "--rt-prefix", want: "--rt-prefix names a linked library's hooks; --emit-ir links nothing", refusal: true } }

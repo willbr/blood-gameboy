@@ -299,6 +299,9 @@ fn Sm83.binary(mut s: Sm83, dst: u32, width: u64, op: BirBinOp, lhs: u32, rhs: u
         .BitAnd => ("and", "and", false)
         .BitOr => ("or", "or", false)
         .BitXor => ("xor", "xor", false)
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap | .IntMulHigh => fail sm_gap("multiplication is not supported yet")
+        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => fail sm_gap("division is not supported yet")
+        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap | .RotateLeft | .RotateRight => fail sm_gap("shifts are not supported yet")
         _ => fail sm_gap("binary operator")
     }
     let commutes = name != "sub"

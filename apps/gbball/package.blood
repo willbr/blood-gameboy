@@ -1,0 +1,7 @@
+/// `gbball`: a ball the d-pad moves around a Game Boy screen, the example for `--target gameboy`.
+Package {
+    name: "gbball"
+    src: "."
+    entry: "gbball.main"
+    ffi: Ffi { symbols: ["gb_peek", "gb_poke"] }
+}

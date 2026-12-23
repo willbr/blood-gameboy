@@ -4,6 +4,7 @@ namespace blood.drive;
 
 fn qv2_target_triple(cmd: Command) -> str {
     match cmd {
+        .Build { emit_ir: true, target, .. } if target == blood.emit.GAMEBOY_TARGET => blood.emit.GAMEBOY_CHECKED_AS
         .Build { target, .. } if target != "" => resolve_cli_target(target)
         .Profile { req } if req.target != "" => resolve_cli_target(req.target)
         _ => blood.drive_core.host_target_triple()

@@ -2450,6 +2450,25 @@ test "cli_parse: blood build --no-fallback parses on dev builds and refuses defa
     }
 }
 
+test "cli_parse: --target gameboy builds a ROM and refuses every other output option" {
+    match pa(["build", "app.main", "--target", "gameboy", "-o", "app.gb"])?.cmd {
+        Command.Build { target, emit_ir, out, .. } => assert target == "gameboy" && emit_ir && out == "app.gb"
+        _ => assert false
+    }
+    let bad: Vec<Vec<str>> = [
+        ["build", "app.main", "--target", "gameboy"],
+        ["build", "app.main", "--target", "gameboy", "-o", "app.gb", "--dev"],
+        ["build", "app.main", "--target", "gameboy", "-o", "app.gb", "--emit", "ir"],
+        ["build", "app.main", "--target", "gameboy", "-o", "app.gb", "--opt", "3"],
+    ]
+    for argv in bad {
+        assert try { let _ = pa(argv)?; false } catch {
+            CliError.BadOperand { verb: "build", arg: "--target", want, refusal: true } => want.contains("gameboy")
+            _ => ?
+        }
+    }
+}
+
 test "cli_parse: build --emit selects output kind, conflicts with legacy flags, and hides internal/legacy flags from help" {
     let exe_argv: Vec<Vec<str>> = [
         ["build", "app.main", "-o", "out", "--emit", "exe"],

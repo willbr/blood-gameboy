@@ -85,6 +85,7 @@ blood load --stage-only .
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform |
+| `--target gameboy` | Experimental: a Game Boy ROM from a small subset of Blood, through RGBDS. See [`gbball`](../apps/gbball/) |
 
 Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17, Mac Catalyst 17,
 tvOS 17, visionOS 1 and watchOS 26 (10 in the simulator), or newer.

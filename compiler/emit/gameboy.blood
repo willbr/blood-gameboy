@@ -1,0 +1,156 @@
+/// `--target gameboy`: a closed program to a Game Boy ROM, through SM83 assembly and RGBDS.
+///
+/// The program is checked as one for `wasm32-unknown-unknown`, the target with no operating system.
+/// Each function `main` reaches is verified as it is for LLVM, lowered by
+/// [[compiler.sm83_function]], and linked with the constant byte arrays it reads.
+namespace blood.emit;
+
+pub const GAMEBOY_TARGET: str = "gameboy"
+/// The target a Game Boy program is checked for.
+pub const GAMEBOY_CHECKED_AS: str = "wasm32-unknown-unknown"
+
+@derive(Copy)
+pub struct GameboyReport { pub functions: u64, pub constants: u64 }
+
+/// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow and 2 for bounds.
+priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    call ENTRY\nfinish::\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\nsm83_trap:\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\n"
+
+@derive(Eq, Copy)
+priv enum GameboyVisit { New, Open, Done }
+
+priv struct GameboyLink {
+    priv ctx: DirectWorkerCtx
+    priv units: Vec<DirectFnUnit>
+    /// A function's symbol to its place in `units`.
+    priv by_sym: Map<str, u64>
+    priv labels: Vec<str>
+    priv state: Vec<GameboyVisit>
+    priv consts: Map<str, Vec<u8>>
+    priv used: Set<str> = Set.new()
+    priv text: str = ""
+    priv functions: u64 = 0
+}
+
+/// An assembler label for symbol `@blood$<label>$<hash>`, unlike any in `taken`.
+priv fn gameboy_label(sym: str, mut taken: Set<str>) -> str {
+    let parts = sym.split("$")
+    let raw = if parts.len() > 2 { parts[1].clone() } else { sym.clone() }
+    let name = "f_"
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let keep = b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8
+        name.push(if keep { raw[i..i + 1] } else { "_" })
+    }
+    let label = name.clone()
+    let n: u64 = 2
+    while !taken.insert(label.clone()) { label = "${name}_$n"; n += 1 }
+    label
+}
+
+/// The bytes of a `[u8; N]` constant, or None for any other.
+priv fn gameboy_bytes(c: blood.Baked) -> Option<Vec<u8>> {
+    let compiler.BirConstNode.Array { items } = c.nodes[c.root.to_u64()] else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(items.len())
+    for i in items {
+        let compiler.BirConstNode.Scalar { scalar: .U8, bits } = c.nodes[i.to_u64()] else { return .None }
+        out.push((bits & 255).to_u8())
+    }
+    .Some(out)
+}
+
+/// Lowers unit `at` after every function it calls.
+priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
+    let item = l.labels[at].clone()
+    if l.state[at] is .Done { return }
+    if l.state[at] is .Open { fail EmitFault.BodyGap { item, reason: "recursion: a Game Boy function keeps its arguments at fixed addresses" } }
+    l.state[at] = .Open
+    let (raw, _) = dev_unit_input(l.ctx, l.units[at])?
+    let input = try { emit_direct_verify_unit(move raw)?.into_input() } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
+    }
+    let defs: Map<u32, compiler.SmDef> = Map.new()
+    // A function that calls itself is not among its own callees.
+    defs.insert(input.function.def, .Function(item.clone()))
+    let callees: Vec<u64> = []
+    for c in input.callees {
+        if l.by_sym.lookup(compiler.unit_sym_text(c.syms.fn_sym)) is .Some(to) {
+            defs.insert(c.def, .Function(l.labels[to].clone()))
+            callees.push(to)
+        }
+    }
+    for c in input.consts {
+        if c.static_scalar is .Some(bits) { defs.insert(c.def, .Scalar(bits)); continue }
+        let sym = compiler.unit_sym_text(c.const_sym)
+        if !l.consts.contains(sym) { continue }
+        defs.insert(c.def, .Table(sym.replace("@", "")))
+        l.used.insert(sym)
+    }
+    // Lowering first names what this subset cannot do; a callee it never reaches says less.
+    let code = try { compiler.sm83_function(input.function, input.types, item, move defs)? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
+    }
+    for to in callees { gameboy_visit(mut l, to)? }
+    l.text.push(code)
+    l.functions += 1
+    l.state[at] = .Done
+}
+
+/// RGBDS source for the program `prog` starts at its `main`.
+pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.UnitEmitterId) -> (str, GameboyReport) needs { std.os.Libc } fails { EmitFault } {
+    let blood.query.BundleEntry.Main { entry_unit, .. } = prog.entry else {
+        fail EmitFault.BodyGap { item: "entry", reason: "a Game Boy program starts at `main`" }
+    }
+    let entry = prog.units[entry_unit].id
+    let consts: Map<str, Vec<u8>> = Map.new()
+    for c in prog.consts {
+        let blood.link.UnitId.Symbol { sym } = c.id else { continue }
+        if gameboy_bytes(c.baked) is .Some(bytes) { consts.insert("@qconst_val_${compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)}", bytes) }
+    }
+    let cc = CcIdentity { version: "", target: prog.target.clone(), flags: [] }
+    let (_, inp, _, _) = emit_build_direct_input(move prog, .Release, "", cc, "", emitter, emit_width(), .None)?
+    let ctx = emit_direct_worker_ctx_take(mut inp.table)?
+    let units: Vec<DirectFnUnit> = []
+    for u in inp.fn_units.values_view() { units.push(u.clone()) }
+    let l = GameboyLink { ctx, units, by_sym: Map.new(), labels: [], state: [], consts }
+    let taken: Set<str> = Set.new()
+    let start: Option<u64> = .None
+    for i in 0..l.units.len() {
+        let sym = compiler.unit_sym_text(emit_unit_syms(l.units[i].id, l.ctx.env.label_by_id)?.fn_sym)
+        l.labels.push(gameboy_label(sym, mut taken))
+        l.by_sym.insert(sym, i)
+        l.state.push(.New)
+        if l.units[i].id == entry { start = .Some(i) }
+    }
+    let .Some(first) = start else { fail EmitFault.BodyGap { item: "entry", reason: "`main` has no unit" } }
+    gameboy_visit(mut l, first)?
+    let out = GAMEBOY_START.replace("ENTRY", l.labels[first])
+    out.push(l.text)
+    let used = blood.sorted<str>(l.used.items_view())
+    for sym in used {
+        let name = sym.replace("@", "")
+        let bytes = l.consts.lookup(sym) ?? continue
+        out.push("SECTION \"$name\", ROM0\n$name: db ${std.text.join(["$b" for b in bytes], ", ")}\n")
+    }
+    (out, GameboyReport { functions: l.functions, constants: used.len() })
+}
+
+priv fn gameboy_tool(name: str, args: Vec<str>) needs { std.os.Libc } fails { EmitFault } {
+    let cmd = std.sys.command(name)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { path, .. } => fail EmitFault.CcSpawn { at: "$name (install RGBDS)", path } }
+    }
+    let code = blood.drive_core.exit_code(out.status)
+    if code != 0 { fail EmitFault.CcFailed { at: name.clone(), exit: code, stderr: out.stderr } }
+}
+
+/// Writes the ROM at `out`, its assembly at `out.asm` and its debugger symbols at `out.sym`.
+pub fn emit_gameboy_rom(move prog: blood.query.ClosedBundle, emitter: compiler.UnitEmitterId, out: str) -> GameboyReport needs { std.os.Libc } fails { EmitFault } {
+    let (text, report) = gameboy_assembly(move prog, emitter)?
+    try { blood.drive_core.write_rsp("$out.asm", text)? } catch { std.os.Errno { code } => fail EmitFault.Io { code, path: "$out.asm" } }
+    defer std.os.unlink_quiet("$out.o")
+    gameboy_tool("rgbasm", ["-o", "$out.o", "$out.asm"])?
+    gameboy_tool("rgblink", ["-o", out.clone(), "-n", "$out.sym", "$out.o"])?
+    gameboy_tool("rgbfix", ["-v", "-p", "0xff", out.clone()])?
+    report
+}
