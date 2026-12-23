@@ -12,8 +12,18 @@ pub const GAMEBOY_CHECKED_AS: str = "wasm32-unknown-unknown"
 @derive(Copy)
 pub struct GameboyReport { pub functions: u64, pub constants: u64 }
 
-/// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow and 2 for bounds.
-priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    call ENTRY\nfinish::\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\nsm83_trap:\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\n"
+/// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow, 2 for bounds and 3 for a shift count.
+priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    call ENTRY\nfinish::\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\n    jr sm83_trap\nsm83_trap_shift::\n    ld a, 3\nsm83_trap:\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\n"
+
+/// High RAM less `hTrap` and `hMul`.
+priv const GAMEBOY_CELLS: u64 = 124
+
+/// HL = A * L. H gives up a bit of A for each bit of the product that comes in below it.
+priv const GAMEBOY_MUL8: str = "SECTION \"sm83_mul8\", ROM0\nsm83_mul8::\n    push de\n    ld e, l\n    ld d, 0\n    ld h, a\n    ld l, d\nREPT 8\n    add hl, hl\n    jr nc, :+\n    add hl, de\n:\nENDR\n    pop de\n    ret\n"
+
+/// HL = HL * [hMul], from the top bit down, so a sum past 16 bits means the product is too. CHECK
+/// stands for what follows each sum. A multiplier below 256 skips its high byte.
+priv const GAMEBOY_MUL16: str = "SECTION \"NAME\", ROM0\nNAME::\n    push bc\n    ld b, h\n    ld c, l\n    ld hl, 0\n    ldh a, [hMul + 1]\n    or a\n    jr z, .low\nREPT 8\n    add hl, hl\nCHECK    add a, a\n    jr nc, :+\n    add hl, bc\nCHECK:\nENDR\n.low\n    ldh a, [hMul]\nREPT 8\n    add hl, hl\nCHECK    add a, a\n    jr nc, :+\n    add hl, bc\nCHECK:\nENDR\n    pop bc\n    ret\n"
 
 @derive(Eq, Copy)
 priv enum GameboyVisit { New, Open, Done }
@@ -31,6 +41,8 @@ priv struct GameboyLink {
     priv used: Set<str> = Set.new()
     priv text: str = ""
     priv functions: u64 = 0
+    /// HRAM the functions' cells take, from $ff80.
+    priv cells: u64 = 0
 }
 
 /// An assembler label for symbol `@blood$<label>$<hash>`, unlike any in `taken`.
@@ -90,6 +102,7 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
     }
     l.text.push(code)
+    if how.cells > l.cells { l.cells = how.cells }
     l.done.insert(at, how)
     l.functions += 1
     l.state[at] = .Done
@@ -125,6 +138,13 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     gameboy_visit(mut l, first)?
     let out = GAMEBOY_START.replace("ENTRY", l.labels[first])
     out.push(l.text)
+    if l.cells > GAMEBOY_CELLS { fail EmitFault.BodyGap { item: "entry", reason: "locals outside registers need ${l.cells} bytes of high RAM, and there are $GAMEBOY_CELLS" } }
+    if l.cells > 0 { out.push("SECTION \"cells\", HRAM[$$ff80]\n    ds ${l.cells}\n") }
+    if l.text.contains("sm83_mul8") { out.push(GAMEBOY_MUL8) }
+    if l.text.contains("[hMul") { out.push("SECTION \"mul\", HRAM\nhMul: ds 2\n") }
+    for (name, check) in [("sm83_mul16", ""), ("sm83_mul16_checked", "    jp c, sm83_trap_overflow\n")] {
+        if l.text.contains("$name\n") { out.push(GAMEBOY_MUL16.replace("NAME", name).replace("CHECK", check)) }
+    }
     let used = blood.sorted<str>(l.used.items_view())
     for sym in used {
         let name = sym.replace("@", "")
