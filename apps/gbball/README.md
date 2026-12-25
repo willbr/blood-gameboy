@@ -9,11 +9,15 @@ blood build gbball.main --target gameboy -o gbball.gb
 
 The build also writes `gbball.gb.asm` and `gbball.gb.sym`.
 
-Supported: `u8`, `u16` and `bool` locals, fixed `[u8; N]` arrays, constant byte tables, loops, comparisons,
-addition, subtraction, multiplication, division, remainder, shifts, `&`, `|`, `^`, `rotate_left` and `rotate_right` on bytes,
-`to_u8` and `to_u16`, and calls with scalars and up to two arrays. Overflow, bounds, shift and divisor checks stay on; a
-failed one halts the program with 1, 2, 3 or 4 in `hTrap`. Anything else, recursion included, fails the build. Hardware is
-reached through an `extern service` with `gb_peek` and `gb_poke`, as `main.blood` shows.
+Supported: `u8`, `u16` and `bool`, structs, tuples and fixed arrays of these and of each other, constants of any
+of them, loops, comparisons, addition, subtraction, multiplication, division, remainder, shifts, `&`, `|`, `^`,
+`!`, `rotate_left` and `rotate_right` on bytes, `to_u8` and `to_u16`, and calls, with `mut` parameters and returned
+structs. Overflow, bounds, shift and divisor checks stay on; a failed one halts the program with 1, 2, 3 or 4 in
+`hTrap`. Anything else, recursion, enums and signed numbers included, fails the build. Hardware is reached through an
+`extern service` with `gb_peek` and `gb_poke`, as `main.blood` shows.
+
+A `u64`, which every index is, keeps 16 bits: a sum, difference or product of `u64`s that needs more halts the program as
+an overflow, where another target would carry on.
 
 The same service turns on interrupts: `gb_on_vblank`, `gb_on_stat`, `gb_on_timer`, `gb_on_serial` and
 `gb_on_joypad` each take the `@c_symbol` address of a `@c_fn` with no parameters, one handler to an interrupt.

@@ -2,7 +2,7 @@
 ///
 /// The program is checked as one for `wasm32-unknown-unknown`, the target with no operating system.
 /// Each function `main` reaches is verified as it is for LLVM, lowered by
-/// [[compiler.sm83_function]], and linked with the constant byte arrays it reads.
+/// [[compiler.sm83_function]], and linked with the constants it reads.
 namespace blood.emit;
 
 pub const GAMEBOY_TARGET: str = "gameboy"
@@ -38,6 +38,9 @@ priv const GAMEBOY_DIV8: str = "SECTION \"sm83_div8\", ROM0\nsm83_div8::\n    in
 /// eight steps do, with the rest in HL. A smaller one divides DE a byte at a time, with the rest in A.
 priv const GAMEBOY_DIV16: str = "SECTION \"sm83_div16\", ROM0\nsm83_div16::\n    push bc\n    push de\n    ld d, h\n    ld e, l\n    ldh a, [hMul]\n    ld c, a\n    ldh a, [hMul + 1]\n    ld b, a\n    or a\n    jp z, .byte\n    ld l, d\n    ld h, 0\nREPT 8\n    sla e\n    rl l\n    rl h\n    ld a, l\n    sub c\n    ld d, a\n    ld a, h\n    sbc a, b\n    jr c, :+\n    ld h, a\n    ld l, d\n    inc e\n:\nENDR\n    ld d, 0\n    jp .done\n.byte\n    or c\n    jp z, sm83_trap_division\n    ld a, d\n    cp c\n    jr c, .small\n    xor a\nREPT 8\n    sla d\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc d\n:\nENDR\n    jr .low\n.small\n    ld d, 0\n.low\nREPT 8\n    sla e\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc e\n:\nENDR\n    ld l, a\n    ld h, 0\n.done\n    ld a, l\n    ldh [hMul], a\n    ld a, h\n    ldh [hMul + 1], a\n    ld h, d\n    ld l, e\n    pop de\n    pop bc\n    ret\n"
 
+/// Copies bytes from HL to DE, first to last: C of them, or 256 for 0, and 256 more for each B past 1.
+priv const GAMEBOY_COPY: str = "SECTION \"sm83_copy\", ROM0\nsm83_copy::\n    ld a, [hl+]\n    ld [de], a\n    inc de\n    dec c\n    jr nz, sm83_copy\n    dec b\n    jr nz, sm83_copy\n    ret\n"
+
 @derive(Eq, Copy)
 priv enum GameboyVisit { New, Open, Done }
 
@@ -51,8 +54,9 @@ priv struct GameboyLink {
     /// How to call each function already lowered.
     priv done: Map<u64, compiler.SmCallee> = Map.new()
     priv state: Vec<GameboyVisit>
-    priv consts: Map<str, Vec<u8>>
-    priv used: Set<str> = Set.new()
+    priv consts: Map<str, blood.Baked>
+    /// The bytes of each constant read from ROM.
+    priv used: Map<str, Vec<u8>> = Map.new()
     priv text: str = ""
     priv functions: u64 = 0
     /// HRAM the functions' cells take, from $ff80.
@@ -79,15 +83,43 @@ priv fn gameboy_label(sym: str, mut taken: Set<str>) -> str {
     label
 }
 
-/// The bytes of a `[u8; N]` constant, or None for any other.
-priv fn gameboy_bytes(c: blood.Baked) -> Option<Vec<u8>> {
-    let compiler.BirConstNode.Array { items } = c.nodes[c.root.to_u64()] else { return .None }
-    let out: Vec<u8> = Vec.with_capacity(items.len())
-    for i in items {
-        let compiler.BirConstNode.Scalar { scalar: .U8, bits } = c.nodes[i.to_u64()] else { return .None }
-        out.push((bits & 255).to_u8())
+/// Appends node `at` of a constant, a `ty` of `input`, laid out as [[compiler.sm83_function]] reads it.
+/// False when it holds anything but numbers, structs, tuples and arrays.
+priv fn gameboy_bytes(c: blood.Baked, at: u32, input: compiler.UnitInput, ty: u32, mut out: Vec<u8>) -> bool {
+    match c.nodes[at.to_u64()] {
+        .Unit => true
+        .Bool { value } => { out.push(if value { 1 } else { 0 }); true }
+        .Scalar { scalar, bits } => {
+            if !(scalar is .U8 | .U16 | .U64) || bits > 65535 { return false }
+            out.push((bits & 255).to_u8())
+            if !(scalar is .U8) { out.push((bits >> 8).to_u8()) }
+            true
+        }
+        .Array { items } => {
+            let compiler.BirTypeNode.Array { elem, .. } = input.types[ty.to_u64()] else { return false }
+            for i in items { if !gameboy_bytes(c, i, input, elem, mut out) { return false } }
+            true
+        }
+        .Tuple { items } => {
+            let compiler.BirTypeNode.Tuple { items: tys } = input.types[ty.to_u64()] else { return false }
+            for i in 0..items.len() { if !gameboy_bytes(c, items[i], input, tys[i], mut out) { return false } }
+            true
+        }
+        .Struct { fields, .. } => {
+            let compiler.BirTypeNode.Struct { def } = input.types[ty.to_u64()] else { return false }
+            for d in input.structs {
+                if d.def != def { continue }
+                for want in d.fields {
+                    let found = false
+                    for x in fields { if x.name == want.name { found = gameboy_bytes(c, x.value, input, want.ty, mut out) } }
+                    if !found { return false }
+                }
+                return true
+            }
+            false
+        }
+        _ => false
     }
-    .Some(out)
 }
 
 /// Lowers unit `at` after every function it calls.
@@ -112,11 +144,12 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
     for c in input.consts {
         if c.static_scalar is .Some(bits) { defs.insert(c.def, .Scalar(bits)); continue }
         let sym = compiler.unit_sym_text(c.const_sym)
-        if !l.consts.contains(sym) { continue }
+        let bytes: Vec<u8> = []
+        if l.consts.lookup(sym) is .Some(baked) { if !gameboy_bytes(baked, baked.root, input, c.ty, mut bytes) { continue } } else { continue }
         defs.insert(c.def, .Table(sym.replace("@", "")))
-        l.used.insert(sym)
+        l.used.insert(sym, bytes)
     }
-    let (code, how) = try { compiler.sm83_function(input.function, input.types, item, l.base, move defs)? } catch {
+    let (code, how) = try { compiler.sm83_function(input.function, input.types, input.structs, item, l.base, move defs)? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
     }
     l.text.push(code)
@@ -173,10 +206,10 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
         fail EmitFault.BodyGap { item: "entry", reason: "a Game Boy program starts at `main`" }
     }
     let entry = prog.units[entry_unit].id
-    let consts: Map<str, Vec<u8>> = Map.new()
+    let consts: Map<str, blood.Baked> = Map.new()
     for c in prog.consts {
         let blood.link.UnitId.Symbol { sym } = c.id else { continue }
-        if gameboy_bytes(c.baked) is .Some(bytes) { consts.insert("@qconst_val_${compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)}", bytes) }
+        consts.insert("@qconst_val_${compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)}", c.baked.clone())
     }
     let cc = CcIdentity { version: "", target: prog.target.clone(), flags: [] }
     let (_, inp, _, _) = emit_build_direct_input(move prog, .Release, "", cc, "", emitter, emit_width(), .None)?
@@ -202,6 +235,7 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     if l.cells > GAMEBOY_CELLS { fail EmitFault.BodyGap { item: "entry", reason: "locals outside registers need ${l.cells} bytes of high RAM, and there are $GAMEBOY_CELLS" } }
     if l.cells > 0 { out.push("SECTION \"cells\", HRAM[$$ff80]\n    ds ${l.cells}\n") }
     if l.text.contains("sm83_wait") { out.push(GAMEBOY_WAIT) }
+    if l.text.contains("sm83_copy") { out.push(GAMEBOY_COPY) }
     if l.text.contains("sm83_mul8") { out.push(GAMEBOY_MUL8) }
     if l.text.contains("sm83_div8") { out.push(GAMEBOY_DIV8) }
     if l.text.contains("sm83_div16") { out.push(GAMEBOY_DIV16) }
@@ -209,10 +243,10 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     for (name, check) in [("sm83_mul16", ""), ("sm83_mul16_checked", "    jp c, sm83_trap_overflow\n")] {
         if l.text.contains("$name\n") { out.push(GAMEBOY_MUL16.replace("NAME", name).replace("CHECK", check)) }
     }
-    let used = blood.sorted<str>(l.used.items_view())
+    let used = blood.sorted<str>(l.used.keys_view())
     for sym in used {
         let name = sym.replace("@", "")
-        let bytes = l.consts.lookup(sym) ?? continue
+        let bytes = l.used.lookup(sym) ?? continue
         out.push("SECTION \"$name\", ROM0\n$name: db ${std.text.join(["$b" for b in bytes], ", ")}\n")
     }
     (out, GameboyReport { functions: l.functions, constants: used.len() })

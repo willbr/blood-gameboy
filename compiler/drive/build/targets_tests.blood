@@ -447,7 +447,8 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion" {
         let again = "fn a(n: u8) -> u8 {\n    if n == 0 { return 0 }\n    a(n - 1)\n}\nfn main() -> u8 { provide { Hw } { a(Hw.peek(0xff44u16)) } }\n"
         let over = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) / 100u8) + Hw.peek(0xff43u16) % Hw.peek(0xff45u16) } }\n"
         let times = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) * Hw.peek(0xff45u16)) >> (Hw.peek(0xff43u16) * 5u8) } }\n"
-        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("again", again, "recursion"), ("over", over, "")] {
+        let foes = "@derive(Copy)\nstruct Pos { x: u8, y: u8 }\n@derive(Copy)\nstruct Foe { at: Pos, score: u16, alive: bool }\nconst BOSS: Foe = Foe { score: 300, alive: true, at: Pos { x: 7, y: 9 } }\nfn step(mut f: Foe, by: u8) { if !f.alive { f.at.x += by } }\nfn foe(x: u8) -> Foe { Foe { at: Pos { x, y: 2 }, score: 9, alive: false } }\nfn main() -> u8 { provide { Hw } {\n    let fs: [Foe; 8] = [foe(Hw.peek(0xff44u16)); 8]\n    fs[3] = BOSS\n    let n: u64 = 3\n    for i in 0..8 { step(mut fs[i], 2u8); fs[i].at.y += 1; if fs[i].alive { n = n + i } }\n    fs[n].at.y } }\n"
+        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("foes", foes, ""), ("again", again, "recursion"), ("over", over, "")] {
             let root = "$dir/$name"
             tgt_lib_app(root, ["gb_peek", "gb_poke"], [("main.blood", "$hw$body")])?
             let cmd = Command.Build { entry: "app.main", out: "$root/a.gb", emit_ir: true, target: "gameboy" }
@@ -464,6 +465,15 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion" {
                 assert asm.contains("call sm83_mul8") && asm.contains("sm83_mul8::") && !asm.contains("sm83_mul16")
                 // Times five needs no routine, and a shift by eight or more traps.
                 assert asm.contains("cp 52\n    jp nc, sm83_trap_overflow") && asm.contains("cp 8\n    jp nc, sm83_trap_shift")
+                continue
+            }
+            if name == "foes" {
+                // Fields are packed in the order they are declared, whatever order a constant names them in.
+                assert asm.contains("db 7, 9, 44, 1, 1\n") && asm.contains(": ds 40\n")
+                // A `mut` struct goes as its address, and an unknown index is checked.
+                assert asm.contains("call f_app_app_step") && asm.contains("sbc a, 0\n    jp nc, sm83_trap_bounds")
+                // A field changed in place is written where it was read.
+                assert asm.contains("ld a, [hl]\n    add a, 1\n    jp c, sm83_trap_overflow\n    ld [hl], a\n")
                 continue
             }
             if name == "over" {
@@ -483,7 +493,8 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion" {
     }
 }
 
-test "K2 --target gameboy lowers interrupt handlers apart from main and refuses what would hang" {
+/// Builds each `main` body and wants its refusal, or with "" a program with a handler of its own.
+priv fn tgt_gameboy_irq(cases: Vec<(str, str)>) needs { std.test.Asserts } fails { blood.drive_core.BackingRefused, blood.drive_core.IoFailed, std.Malformed, std.NotFound, std.sys.IoError, blood.emit.EmitFault, std.os.Errno } {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-gameboy-irq")?
         defer { std.os.remove_all(dir) ?? () }
@@ -491,12 +502,7 @@ test "K2 --target gameboy lowers interrupt handlers apart from main and refuses 
         let (lib, id, mounted) = drive_stage_std(dir)?
         tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }\n" } else { "Workspace { members: [\"std\", \"app\"] }\n" })?
         let hw = "namespace app;\npub extern service Hw {\n    fn poke(at: u16, v: u8) = \"gb_poke\";\n    fn on_vblank(run: std.ffi.CFn<fn() -> ()>) = \"gb_on_vblank\";\n    fn wait() = \"gb_wait\";\n    @c_symbol(\"app_tick\") fn tick_fn() -> std.ffi.CFn<fn() -> ()>;\n    @c_symbol(\"app_nap\") fn nap_fn() -> std.ffi.CFn<fn() -> ()>;\n}\n@c_fn(\"app_tick\") pub fn tick() needs { Hw } { mark(1u8) }\n@c_fn(\"app_nap\") pub fn nap() needs { Hw } { Hw.wait() }\nfn mark(n: u8) needs { Hw } { Hw.poke(0xc800u16, n) }\n"
-        for (body, want) in [
-            ("Hw.on_vblank(Hw.tick_fn())\n    Hw.wait()\n    mark(2u8)", ""),
-            ("Hw.on_vblank(Hw.tick_fn())\n    Hw.on_vblank(Hw.nap_fn())", "two handlers"),
-            ("Hw.on_vblank(Hw.nap_fn())", "a handler may not wait"),
-            ("Hw.wait()", "sleep forever"),
-        ] {
+        for (body, want) in cases {
             tgt_lib_app("$dir/app", ["gb_*", "app_*"], [("main.blood", "${hw}fn main() -> u8 { provide { Hw } { $body }\n    0 }\n")])?
             let out = "$dir/a.gb"
             let run = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "app.main", out: out.clone(), emit_ir: true, target: "gameboy" }), dir, mut lib, id)?
@@ -508,6 +514,20 @@ test "K2 --target gameboy lowers interrupt handlers apart from main and refuses 
             assert asm.contains("f_app_app_mark::") && asm.contains("f_app_app_mark_2::")
         }
     }
+}
+
+test "K2 --target gameboy lowers interrupt handlers apart from main and refuses two for one" {
+    tgt_gameboy_irq([
+        ("Hw.on_vblank(Hw.tick_fn())\n    Hw.wait()\n    mark(2u8)", ""),
+        ("Hw.on_vblank(Hw.tick_fn())\n    Hw.on_vblank(Hw.nap_fn())", "two handlers"),
+    ])?
+}
+
+test "K2 --target gameboy refuses waits that would hang" {
+    tgt_gameboy_irq([
+        ("Hw.on_vblank(Hw.nap_fn())", "a handler may not wait"),
+        ("Hw.wait()", "sleep forever"),
+    ])?
 }
 
 test "K2 --dev --emit-ir prints the seed JSON and ignores link-only flags" {
