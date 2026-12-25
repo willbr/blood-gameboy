@@ -100,7 +100,8 @@ priv fn gameboy_label(sym: str, mut taken: Set<str>) -> str {
 }
 
 /// Appends node `at` of a constant, a `ty` of `input`, laid out as [[compiler.sm83_function]] reads it.
-/// False when it holds anything but numbers, structs, tuples and arrays.
+/// False when it holds anything but numbers, structs, tuples, arrays
+/// and enums of these.
 priv fn gameboy_bytes(c: blood.Baked, at: u32, input: compiler.UnitInput, ty: u32, mut out: Vec<u8>) -> bool {
     match c.nodes[at.to_u64()] {
         .Unit => true
@@ -130,6 +131,30 @@ priv fn gameboy_bytes(c: blood.Baked, at: u32, input: compiler.UnitInput, ty: u3
                     for x in fields { if x.name == want.name { found = gameboy_bytes(c, x.value, input, want.ty, mut out) } }
                     if !found { return false }
                 }
+                return true
+            }
+            false
+        }
+        .Enum { variant, fields, .. } => {
+            let compiler.BirTypeNode.Enum { def } = input.types[ty.to_u64()] else { return false }
+            for d in input.enums {
+                if d.def != def { continue }
+                // A shorter variant is filled up to the longest, so the next element is in its place.
+                let from = out.len()
+                for i in 0..d.variants.len() {
+                    let v = d.variants[i]
+                    if v.name == variant {
+                        if i > 255 { return false }
+                        out.push(i.to_u8())
+                        for want in v.fields {
+                            let found = false
+                            for x in fields { if x.name == want.name { found = gameboy_bytes(c, x.value, input, want.ty, mut out) } }
+                            if !found { return false }
+                        }
+                    }
+                }
+                let size = try { compiler.sm83_size(input.types, input.structs, input.enums, ty)? } catch { compiler.BodyGap { .. } => return false }
+                for _ in out.len()..from + size { out.push(0) }
                 return true
             }
             false
@@ -165,7 +190,7 @@ priv fn gameboy_visit(mut l: GameboyLink, at: u64) fails { EmitFault } {
         defs.insert(c.def, .Table(sym.replace("@", "")))
         l.used.insert(sym, bytes)
     }
-    let (code, how) = try { compiler.sm83_function(input.function, input.types, input.structs, item, l.base, move defs)? } catch {
+    let (code, how) = try { compiler.sm83_function(input.function, input.types, input.structs, input.enums, item, l.base, move defs)? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
     }
     l.text.push(code)
