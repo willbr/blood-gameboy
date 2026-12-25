@@ -383,7 +383,10 @@ priv fn parse_inline_props(src: [u8], mut p: Parser) -> PendingProp fails { Erro
         } else {
             break
         }
-        let after: u64 = skip_hws(src, p.pos)
+        if p.pos < n && !is_ws_or_break(src[p.pos]) {
+            fail make_err(src, .Syntax, p.pos, "expected whitespace after property")
+        }
+        let after = skip_hws(src, p.pos)
         if after < n && (src[after] == '&' || src[after] == '!') {
             p.pos = after
         } else {
@@ -416,7 +419,6 @@ priv fn parse_flow_props(src: [u8], mut p: Parser, block_indent: i32) -> Pending
             pp.anchor_start = a_start.to_u32()
             pp.anchor_len = (a_end - a_start).to_u32()
             p.pos = a_end
-            skip_flow_ws(src, mut p, block_indent)?
         } else if c == '!' {
             if pp.has_tag {
                 fail make_err(src, .Syntax, p.pos, "duplicate tag on node")
@@ -425,10 +427,16 @@ priv fn parse_flow_props(src: [u8], mut p: Parser, block_indent: i32) -> Pending
             pp.has_tag = true
             pp.tag_start = ts
             pp.tag_len = tl
-            skip_flow_ws(src, mut p, block_indent)?
         } else {
             break
         }
+        if p.pos < n {
+            let next = src[p.pos]
+            if !is_ws_or_break(next) && next != ',' && next != ']' && next != '}' {
+                fail make_err(src, .Syntax, p.pos, "expected whitespace after property")
+            }
+        }
+        skip_flow_ws(src, mut p, block_indent)?
     }
     pp
 }
@@ -444,6 +452,7 @@ priv fn insert_map_wrapper(src: [u8], mut p: Parser, at_node: u32, start_off: u3
     let at: u64 = at_node.to_u64()
     let map_hdr: u32 = if is_flow { KIND_MAP | FLAG_FLOW } else { KIND_MAP }
     let map_nd: RawNode = RawNode { hdr: map_hdr, aux: 0u32, start: start_off, len: 1u32 }
+    forget_classes_from(mut p, at_node)
     p.nodes.push(map_nd)
     if old_len > at {
         p.nodes.copy_within(at + 1u64, at, old_len - at)

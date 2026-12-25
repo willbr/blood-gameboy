@@ -1,6 +1,6 @@
 /// Shared schema resolution state: symbols, import graph and visibility, Blood name collision
 /// table, and scoped proto type-name resolution.
-namespace proto.gen;
+namespace proto.gen
 
 @derive(Copy, Eq)
 priv enum SymKind { Message, Enum, Service }
@@ -32,6 +32,12 @@ priv struct NameSeen {
     pub what: str
 }
 
+@derive(Copy)
+priv struct EnumValueSite {
+    priv file_idx: u64
+    priv span: Span
+}
+
 priv struct Builder {
     pub raw: Vec<RawFile>
     pub paths: Vec<str>
@@ -44,6 +50,7 @@ priv struct Builder {
     pub names: Vec<NameSeen>
     priv path_index: Map<str, u64>
     priv symbol_index: Map<str, u64>
+    priv enum_values: Map<str, EnumValueSite>
     priv name_index: Map<str, u64>
 }
 
@@ -69,6 +76,7 @@ priv fn new_builder(move raws: Vec<RawFile>) -> Builder {
         names: Vec.new<NameSeen>(),
         path_index,
         symbol_index: Map.new<str, u64>(),
+        enum_values: Map.new<str, EnumValueSite>(),
         name_index: Map.new<str, u64>(),
     }
     for i in 1..b.raw.len() {
@@ -146,6 +154,19 @@ priv fn check_duplicate_symbol(mut b: Builder, file_idx: u64, full_name: str, sp
         return true
     }
     false
+}
+
+// Enum values belong to their enclosing scope, but are never candidates for
+// type lookup. All type and service names have been collected before validation.
+priv fn check_enum_value_name(mut b: Builder, file_idx: u64, scope: str, value: RawEnumValue) {
+    let full = qualify_scope(scope, value.name)
+    if check_duplicate_symbol(mut b, file_idx, full, value.span) { return }
+    if b.enum_values.get_cloned(full) is .Some(prev) {
+        add_related_diag(mut b, .BloodNameCollision, file_idx, value.span,
+            "duplicate enum value name '${full}'", prev.file_idx, prev.span, "earlier value here")
+    } else {
+        b.enum_values.insert(full, EnumValueSite { file_idx, span: value.span })
+    }
 }
 
 priv fn register_symbol(mut b: Builder, file_idx: u64, package: str, blood_name: str, full_name: str, kind: SymKind, span: Span) {
@@ -243,7 +264,7 @@ priv fn register_service_symbol(mut b: Builder, file_idx: u64, package: str, svc
                     note_wrapper_name(mut b, file_idx, mut wrappers, "${rpc_base}_close", m.span, m_screaming, "typed gRPC server hook")
                 }
                 let upper: str = to_upper_camel(m.name)
-                let variant: str = escape_ident(upper)
+                let variant: str = escape_ident(variant_name(m.name))
                 note_wrapper_name(mut b, file_idx, mut state_variants, variant, m.span, m_screaming, "typed gRPC dispatch state variant")
                 note_wrapper_name(mut b, file_idx, mut state_variants, "${variant}Pending", m.span, m_screaming, "typed gRPC dispatch state variant")
                 if m.client_streaming {
@@ -609,6 +630,71 @@ priv fn check_grpc_decoder_names(mut b: Builder, files: Vec<FileModel>) {
                     }
                 }
             },
+        }
+    }
+}
+
+/// Rejects a reference from a non-empty Blood namespace to a package-less type whose bare Blood
+/// name is already bound in that namespace, since Blood has no root-namespace qualifier syntax.
+priv fn check_root_type_ref(mut b: Builder, file_idx: u64, package: str, full_name: str, span: Span) {
+    let .Some(si) = b.symbol_index.lookup_str(full_name) else { return }
+    if b.symbols[si].package.len() > 0 { return }
+    let key = blood_key(package, b.symbols[si].blood_name)
+    let .Some(ni) = b.name_index.lookup_str(key) else { return }
+    let related = Related {
+        file: b.names[ni].file.clone(),
+        span: b.names[ni].span,
+        message: "${b.names[ni].what} declares Blood name '${key}' here",
+    }
+    add_diag(mut b, .BloodNameCollision, file_idx, span,
+        "package-less type '${full_name}' is shadowed by '${key}' in Blood namespace '${package}' and cannot be qualified",
+        .Some(related))
+}
+
+priv fn check_root_field_type(mut b: Builder, file_idx: u64, package: str, field: Field) {
+    let target = match field.typ {
+        .Plain { typ } => typ
+        .Map { value, .. } => value
+    }
+    match target {
+        .Message { name } | .Enum { name } => check_root_type_ref(mut b, file_idx, package, name, field.span)
+        .Scalar => ()
+    }
+}
+
+priv fn check_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for m in 0..f.messages.len() {
+            let msg = f.messages[m]
+            for k in 0..msg.members.len() {
+                match msg.members[k] {
+                    .Field { field } => check_root_field_type(mut b, i, f.package, field)
+                    .Oneof { oneof } => {
+                        for j in 0..oneof.fields.len() {
+                            check_root_field_type(mut b, i, f.package, oneof.fields[j])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_grpc_root_type_shadows(mut b: Builder, files: Vec<FileModel>) {
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.package.len() == 0 { continue }
+        for s in 0..f.services.len() {
+            let svc = f.services[s]
+            for k in 0..svc.methods.len() {
+                let method = svc.methods[k]
+                check_root_type_ref(mut b, i, f.package, method.input, method.span)
+                if method.output != method.input {
+                    check_root_type_ref(mut b, i, f.package, method.output, method.span)
+                }
+            }
         }
     }
 }

@@ -43,6 +43,9 @@ priv fn parse_stream(src: [u8], mut p: Parser) fails { Error } {
             fail make_err(src, .InvalidDirective, p.pos, "expected '---' after directives")
         }
         if doc_count > 0u32 && !p.allow_multi {
+            if p.next_json_only < p.pos {
+                fail make_json_only_err(src, p.next_json_only)
+            }
             fail make_err(src, .MultipleDocuments, p.pos, "multiple YAML documents in single-document parse")
         }
         let d_off: u32 = p.pos.to_u32()
@@ -67,6 +70,9 @@ priv fn parse_stream(src: [u8], mut p: Parser) fails { Error } {
             kind_flags: FK_DOC,
         }, d_off.to_u64())?
         let explicit_end: bool = parse_doc_body(src, mut p, explicit_start)?
+        if p.next_json_only < p.pos {
+            fail make_json_only_err(src, p.next_json_only)
+        }
         let d_nd: RawNode = p.nodes.get(d_idx.to_u64())
         d_nd.aux = p.nodes.len().to_u32()
         d_nd.len = 1u32
@@ -76,6 +82,9 @@ priv fn parse_stream(src: [u8], mut p: Parser) fails { Error } {
         after_doc_end = explicit_end
         reset_directives(mut p)
         reset_anchor_index(mut p)
+    }
+    if p.next_json_only < n {
+        fail make_json_only_err(src, p.next_json_only)
     }
     if p.has_directives {
         fail make_err(src, .InvalidDirective, p.pos, "directive without document start '---'")
@@ -96,7 +105,7 @@ priv fn estimate_nodes(src: [u8]) -> u64 {
 priv const MAX_INITIAL_NODE_RESERVE: u64 = 1_048_576u64
 
 priv fn parse_buffers(
-    src: [u8], opts: Options, allow_multi: bool,
+    src: [u8], opts: Options, allow_multi: bool, first_json_only: u64,
     mut scratch: ParseScratch, mut doc: Doc,
 ) fails { Error } {
     let nodes: buf<RawNode> = std.mem.replace<buf<RawNode>>(mut doc.nodes, std.buf.new<RawNode>())
@@ -107,8 +116,7 @@ priv fn parse_buffers(
     let frames: buf<Frame> = std.mem.replace<buf<Frame>>(mut scratch.frames, std.buf.new<Frame>())
     let tag_handles: buf<TagHandle> = std.mem.replace<buf<TagHandle>>(mut scratch.tag_handles, std.buf.new<TagHandle>())
     let outer_props: buf<PendingProp> = std.mem.replace<buf<PendingProp>>(mut scratch.outer_props, std.buf.new<PendingProp>())
-    let hash_tab: buf<u32> = std.mem.replace<buf<u32>>(mut scratch.hash_tab, std.buf.new<u32>())
-    let hash_vals: buf<u64> = std.mem.replace<buf<u64>>(mut scratch.hash_vals, std.buf.new<u64>())
+    let keys: KeyClasses = std.mem.replace<KeyClasses>(mut scratch.keys, empty_key_classes())
     let anchor_tab: buf<u32> = std.mem.replace<buf<u32>>(mut scratch.anchor_tab, std.buf.new<u32>())
     let anchor_hashes: buf<u64> = std.mem.replace<buf<u64>>(mut scratch.anchor_hashes, std.buf.new<u64>())
 
@@ -120,8 +128,7 @@ priv fn parse_buffers(
     frames.clear()
     tag_handles.clear()
     outer_props.clear()
-    hash_tab.clear()
-    hash_vals.clear()
+    clear_key_classes(mut keys)
     anchor_tab.clear()
     anchor_hashes.clear()
 
@@ -139,13 +146,13 @@ priv fn parse_buffers(
         frames: move frames,
         tag_handles: move tag_handles,
         outer_props: move outer_props,
-        hash_tab: move hash_tab,
-        hash_vals: move hash_vals,
+        keys: move keys,
         anchor_tab: move anchor_tab,
         anchor_hashes: move anchor_hashes,
         anchor_count: 0u64,
         pos: 0u64,
         line_start: 0u64,
+        next_json_only: first_json_only,
         doc_idx: 0u32,
         seen_yaml_dir: false,
         has_directives: false,
@@ -164,8 +171,7 @@ priv fn parse_buffers(
         p.frames.clear()
         p.tag_handles.clear()
         p.outer_props.clear()
-        p.hash_tab.clear()
-        p.hash_vals.clear()
+        clear_key_classes(mut p.keys)
         p.anchor_tab.clear()
         p.anchor_hashes.clear()
         doc.nodes = std.mem.replace<buf<RawNode>>(mut p.nodes, std.buf.new<RawNode>())
@@ -176,8 +182,7 @@ priv fn parse_buffers(
         scratch.frames = std.mem.replace<buf<Frame>>(mut p.frames, std.buf.new<Frame>())
         scratch.tag_handles = std.mem.replace<buf<TagHandle>>(mut p.tag_handles, std.buf.new<TagHandle>())
         scratch.outer_props = std.mem.replace<buf<PendingProp>>(mut p.outer_props, std.buf.new<PendingProp>())
-        scratch.hash_tab = std.mem.replace<buf<u32>>(mut p.hash_tab, std.buf.new<u32>())
-        scratch.hash_vals = std.mem.replace<buf<u64>>(mut p.hash_vals, std.buf.new<u64>())
+        scratch.keys = std.mem.replace<KeyClasses>(mut p.keys, empty_key_classes())
         scratch.anchor_tab = std.mem.replace<buf<u32>>(mut p.anchor_tab, std.buf.new<u32>())
         scratch.anchor_hashes = std.mem.replace<buf<u64>>(mut p.anchor_hashes, std.buf.new<u64>())
         doc.max_alias_expansions = opts.max_alias_expansions
@@ -206,8 +211,8 @@ priv fn parse_into_core(
     let eff_opts: Options = opts
     if eff_opts.max_decoded_bytes > max_u31 { eff_opts.max_decoded_bytes = max_u31 }
     if eff_opts.max_nodes > max_u31 { eff_opts.max_nodes = max_u31 }
-    validate_utf8_and_printable(src)?
-    parse_buffers(src, eff_opts, allow_multi, mut scratch, mut doc)?
+    let first_json_only = validate_utf8_and_printable(src)?
+    parse_buffers(src, eff_opts, allow_multi, first_json_only, mut scratch, mut doc)?
     doc.src_len = n
     if copy_src && n > 0u64 {
         doc.src.push_bytes(src)

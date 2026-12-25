@@ -220,7 +220,7 @@ priv fn gameboy_tool(name: str, args: Vec<str>) needs { std.os.Libc } fails { Em
 /// Writes the ROM at `out`, its assembly at `out.asm` and its debugger symbols at `out.sym`.
 pub fn emit_gameboy_rom(move prog: blood.query.ClosedBundle, emitter: compiler.UnitEmitterId, out: str) -> GameboyReport needs { std.os.Libc } fails { EmitFault } {
     let (text, report) = gameboy_assembly(move prog, emitter)?
-    try { blood.drive_core.write_rsp("$out.asm", text)? } catch { std.os.Errno { code } => fail EmitFault.Io { code, path: "$out.asm" } }
+    try { blood.drive_core.write_rsp("$out.asm", text)? } catch { std.os.Errno { code } => fail EmitFault.Io { op: .Write, code, path: "$out.asm" } }
     defer std.os.unlink_quiet("$out.o")
     gameboy_tool("rgbasm", ["-o", "$out.o", "$out.asm"])?
     gameboy_tool("rgblink", ["-o", out.clone(), "-n", "$out.sym", "$out.o"])?

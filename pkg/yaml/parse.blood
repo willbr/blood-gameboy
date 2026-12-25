@@ -72,18 +72,50 @@ priv struct Parser {
     priv frames: buf<Frame>,
     priv tag_handles: buf<TagHandle>,
     priv outer_props: buf<PendingProp>,
-    priv hash_tab: buf<u32>,
-    priv hash_vals: buf<u64>,
+    priv keys: KeyClasses,
     priv anchor_tab: buf<u32>,
     priv anchor_hashes: buf<u64>,
     priv anchor_count: u64,
     priv pos: u64,
     priv line_start: u64,
+    priv next_json_only: u64,
     priv doc_idx: u32,
     priv seen_yaml_dir: bool,
     priv has_directives: bool,
     priv allow_multi: bool,
     priv opts: Options,
+}
+
+/// Rejects any `nb-json`-only character before the quoted scalar spanning `open_off..=close_off`
+/// and advances `p.next_json_only` past `close_off`.
+@inline(always)
+priv fn consume_quoted_json_only(
+    src: [u8], mut p: Parser, open_off: u64, close_off: u64,
+) fails { Error } {
+    if p.next_json_only <= close_off {
+        if p.next_json_only <= open_off {
+            fail make_json_only_err(src, p.next_json_only)
+        }
+        p.next_json_only = find_next_json_only(src, close_off + 1)
+    }
+}
+
+/// Whether a block-context node with a preceding-line anchor already opened its implicit wrapper
+/// mapping before parsing the node itself.
+@derive(Copy, Eq)
+priv enum PreOpenMap {
+    Deferred,
+    Alias,
+    Flow(u64),
+}
+
+/// Returns whether the alias at `pos` is followed by a same-line block mapping colon.
+@inline
+priv fn alias_opens_block_map(src: [u8], pos: u64) -> bool {
+    let end: u64 = pos + 1u64
+    while end < src.len && is_anchor_char(src[end]) { end += 1u64 }
+    let after: u64 = skip_hws(src, end)
+    after < src.len && src[after] == ':'
 }
 
 /// Parses a single-line or multiline block-context quoted scalar, flow collection, or alias.
@@ -115,6 +147,7 @@ priv fn parse_block_nonplain(
                 len: a_l,
             }, start)?
         }
+        consume_quoted_json_only(src, mut p, start, p.pos - 1)?
         if !prop_is_empty(inline_pp) { attach_prop(src, mut p, id, inline_pp)? }
         return id
     }
@@ -138,6 +171,7 @@ priv fn parse_block_nonplain(
                 len: a_l,
             }, start)?
         }
+        consume_quoted_json_only(src, mut p, start, p.pos - 1)?
         if !prop_is_empty(inline_pp) { attach_prop(src, mut p, id, inline_pp)? }
         return id
     }
@@ -467,6 +501,35 @@ priv fn parse_doc_body(src: [u8], mut p: Parser, explicit_start: bool) -> bool f
                 let outer: PendingProp = take_outer_prop(mut p)
                 let pass_pp: PendingProp = inline_pp
                 let outer_anc_attached: bool = false
+                let pre_open: PreOpenMap = if outer.has_anchor
+                    && c == '*'
+                    && alias_opens_block_map(src, p.pos)
+                {
+                    .Alias
+                } else if outer.has_anchor && (c == '[' || c == '{') && inline_pp.has_anchor {
+                    .Flow(outer.anchor_start.to_u64())
+                } else {
+                    .Deferred
+                }
+                if pre_open != .Deferred {
+                    // Open the implicit block mapping now so its preceding-line anchor shadows
+                    // older definitions while the alias or anchored flow key is parsed; neither an
+                    // alias nor an already-anchored flow node can hold the outer anchor itself.
+                    let map_idx: u32 = push_node(src, mut p, RawNode {
+                        hdr: KIND_MAP,
+                        aux: 0u32,
+                        start: item_start.to_u32(),
+                        len: 1u32,
+                    }, item_start)?
+                    attach_prop(src, mut p, map_idx, outer)?
+                    outer = prop_empty()
+                    push_frame(src, mut p, Frame {
+                        node_idx: map_idx,
+                        count: 1u32,
+                        indent: start_col,
+                        kind_flags: FK_BMAP_VAL,
+                    }, item_start)?
+                }
                 if (c == '[' || c == '{') && outer.has_anchor && !inline_pp.has_anchor {
                     // Register a preceding-line anchor on the flow container before parsing its
                     // body so aliases inside `[...]` / `{...}` resolve to it (and shadow any
@@ -494,7 +557,9 @@ priv fn parse_doc_body(src: [u8], mut p: Parser, explicit_start: bool) -> bool f
                             fail make_err(src, .InvalidTab, tab_off, "tab character cannot be used for indentation")
                         }
                         check_implicit_key_len(src, item_start, after)?
-                        wrap_implicit_map(src, mut p, nid, item_start.to_u32(), start_col, outer, outer_anc_attached)?
+                        if pre_open == .Deferred {
+                            wrap_implicit_map(src, mut p, nid, item_start.to_u32(), start_col, outer, outer_anc_attached)?
+                        }
                         p.pos = after + 1u64
                         need_val = true
                         on_same_line = true
@@ -502,6 +567,15 @@ priv fn parse_doc_body(src: [u8], mut p: Parser, explicit_start: bool) -> bool f
                         at_line_start = false
                         continue
                     }
+                }
+                match pre_open {
+                    .Deferred => {},
+                    .Flow(dup_off) => {
+                        fail make_err(src, .Syntax, dup_off, "duplicate anchor on node")
+                    },
+                    .Alias => fail make_err(
+                        src, .Syntax, item_start, "alias node cannot have anchor or tag",
+                    ),
                 }
                 if !prop_is_empty(outer) { attach_prop(src, mut p, nid, outer)? }
                 doc_done = finish_value(mut p)

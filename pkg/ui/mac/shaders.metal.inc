@@ -2,8 +2,8 @@
 // - Instanced 80-byte QuadInst: continuous squircle corners, crisp 1px borders,
 //   Wallace analytical Gaussian box shadows (polynomial erf), rounded clip, Jimenez dither.
 // - Instanced 32-byte GlyphInst: CoreText R8 4-subpixel-bin atlas with linear-premultiplied blend,
-//   a run in motion moved between pixels by its fractional origin, and BGRA8
-//   icon/symbol/emoji atlas (icon_fs, sRGB-premultiplied decoded in-shader) sharing glyph_vs.
+//   a run in motion moved between pixels by its fractional origin, BGRA8 color-glyph atlas
+//   (color_glyph_fs), and BGRA8 icon/symbol/emoji atlas (icon_fs) sharing glyph_vs.
 // - Instanced 64-byte StrokeInst: quadratic Bézier and circle-arc distance fields, an arc-length
 //   window with a feathered tail, dashes, and round caps, so a canvas line is one instance.
 // - Glass quads (kind 2 a surface, 3 a pill): a smooth outward normal, a top-down wash, a Fresnel edge
@@ -11,7 +11,8 @@
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture or an external texture slot stretched over
 //   a rect, clipped and tinted.
 // - Frosted backdrop: a 9-tap separable Gaussian ping-pong at half-point resolution, laid inside the
-//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim and lit along it.
+//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim, adding no
+//   light of its own.
 // QuadInst, GlyphInst, StrokeInst, ImageInst, FrameUniforms and FrostUniforms, with their layout asserts,
 // are ui_types.metal.inc, derived from libs/ui/gpu_abi.blood with the same layouts as ui_types.h.
 #ifndef UI_TYPES_METAL
@@ -332,10 +333,11 @@ fragment QuadFOut quad_fs(
             hi_tint = unpre / mx;
         }
 
-        float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
         float4 out_col = float4(q.fill) * fill_cov;
         if (wash > 0.0005f) {
-            float sheen = exp(-ny * 5.2f) * wash * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0f) / 5.2f, 6.0f);
+            float sheen = exp(-max(pt.y - q.rect.y, 0.0f) / wash_span) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
             out_col.a = clamp(out_col.a + sheen * 0.4f, 0.0f, 1.0f);
         }
@@ -603,6 +605,55 @@ fragment float4 glyph_fs(
     float boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
     if (boosted <= 0.002f) discard_fragment();
     return lin * boosted;
+}
+
+// One color-glyph instance (e.g. AppleColorEmoji) from the sRGB-premultiplied BGRA8 color-glyph
+// atlas or a dedicated oversized BGRA8 glyph texture, sharing glyph_vs, clip/feather handling,
+// and fractional-pixel motion with glyph_fs while preserving the glyph's own colors scaled by
+// the run's opacity (in.color.a).
+fragment float4 color_glyph_fs(
+    GlyphVOut in                  [[stage_in]],
+    constant FrameUniforms &u     [[buffer(1)]],
+    texture2d<float> color_atlas  [[texture(0)]],
+    device const ClipRect *clips  [[buffer(2)]],
+    constant float2 &target_px    [[buffer(4)]]
+) {
+    float clip_cov = 1.0f;
+    uint slot = in.clip_ix & 0xFFFFu;
+    if (slot < 16384u) {
+        float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+        ClipRect cr = clips[slot];
+        float aa = 0.5f / max(u.scale, 1.0f);
+        float cc = clip_coverage(cr, pt, aa);
+        if (cc <= 0.0005f) discard_fragment();
+        clip_cov = cc;
+        float4 box = cr.rect;
+        uint feather = (in.clip_ix >> 16) & 0x3FFFu;
+        if (feather != 0u) {
+            float edge = min(pt.y - box.y, box.y + box.w - pt.y);
+            clip_cov *= saturate(edge * (64.0f / float(feather)));
+            if (clip_cov <= 0.0005f) discard_fragment();
+        }
+    }
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    float4 tex = color_atlas.sample(s, in.uv);
+    if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
+        float2 texel = 1.0f / float2(color_atlas.get_width(), color_atlas.get_height());
+        float2 here = step(in.cell, in.size);
+        float2 back = step(float2(1.0f), in.cell);
+        float4 c00 = tex * (here.x * here.y);
+        float4 c10 = color_atlas.sample(s, in.uv - float2(texel.x, 0.0f)) * (back.x * here.y);
+        float4 c01 = color_atlas.sample(s, in.uv - float2(0.0f, texel.y)) * (here.x * back.y);
+        float4 c11 = color_atlas.sample(s, in.uv - texel) * (back.x * back.y);
+        tex = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    }
+    if (tex.a <= 0.002f) discard_fragment();
+    float alpha = saturate(float(in.color.a));
+    float scale = alpha * clip_cov;
+    if (tex.a * scale <= 0.002f) discard_fragment();
+    float3 sr = clamp(tex.rgb / tex.a, float3(0.0f), float3(1.0f));
+    float3 tex_lin = float3(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
+    return float4(tex_lin, tex.a) * scale;
 }
 
 // One icon instance from the BGRA8 icon atlas (sRGB-premultiplied, sampled unorm so bilinear
@@ -986,8 +1037,8 @@ vertex FrostedVOut vs_frosted(
 }
 
 // The blur under the panel, bent toward its centre within a few points of the rim the way a thick
-// pane refracts, its chroma scattered a little, with a soft frost lift toward the top and a thin
-// specular rim lit from above.
+// pane refracts. It adds no light or desaturation of its own: the quad's fill and rim own
+// brightness while the blurred backdrop keeps its chroma.
 fragment FrostedFOut fs_frosted(
     FrostedVOut in               [[stage_in]],
     constant FrostUniforms &f    [[buffer(0)]],
@@ -1025,15 +1076,8 @@ fragment FrostedFOut fs_frosted(
     float2 bent = pt - across * (edge * 3.0f);
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 b = blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f)));
-    // Linear sRGB / ITU-R BT.709 luminance weights (matches kCGColorSpaceSRGB render target).
-    float lum = dot(b.rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
-    float3 scattered = mix(b.rgb, float3(lum), 0.28f);
-    float top_t = clamp(1.0f - (pt.y - f.rect.y) / max(f.rect.w, 1.0f), 0.0f, 1.0f);
-    float frost_lift = (0.008f + 0.012f * top_t * top_t) * b.a;
-    float spec = edge * edge * (0.25f + 0.75f * clamp(-across.y, 0.0f, 1.0f)) * 0.06f;
-    float3 frosted = scattered + float3(frost_lift + spec);
     FrostedFOut out;
-    out.color = float4(frosted * k, k);
+    out.color = float4(b.rgb * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
     return out;
 }

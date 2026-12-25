@@ -13,7 +13,7 @@ no FFI).
   (`get`, `as_bytes`, `as_str`, `emit`, `Doc.to_events`, etc.) without a retained source or passing
   a truncated/mismatched `src` to `*_with` accessors returns `.None` or empty rather than trapping.
 - **SIMD-accelerated scanning** (`std.simd.u8x32`) with full RFC 3629 UTF-8 and YAML 1.2.2
-  `c-printable` validation on every parse.
+  `c-printable` validation on every parse (allowing `nb-json` characters inside quoted scalars).
 - **Lazy YAML 1.2.2 Core Schema resolution** (`is_null*`, `as_bool*`, `as_i64*`, `as_u64*`,
   `as_f64*`) and bounded alias resolution (`resolve`, `resolve_with_budget`) backed by a reusable
   per-document open-addressing anchor index.
@@ -31,6 +31,13 @@ no FFI).
 - Default `Options.default()` enables `allow_duplicate_keys: true` and `validate_aliases: false`
   (matching `yaml-test-suite`, `libyaml`, and `rapidyaml`); set `allow_duplicate_keys: false` or
   `validate_aliases: true` for strict key/alias rejection.
+- `allow_duplicate_keys: false` compares keys by resolved tag and canonical value (YAML 1.2.2,
+  3.2.1.3): `1` and `0x1`, `~` and `null`, or an alias and its target are the same key, while `1`,
+  `1.0` and `"1"` are three. Collection keys compare by content, and mapping entries in any order.
+  Floats compare as `f64`. An integer longer than 1024 decimal digits is compared only with other
+  decimals. An alias inside the collection it names compares by which collection that is.
+- `get` matches the text of a key, following an alias key to its target, so `get(map, "1")` does not
+  find `0x1`.
 
 ## API
 - **Types:** `Doc`, `ParseScratch`, `NodeId`, `NodeKind`, `ScalarStyle`, `Options`, `EmitOptions`,

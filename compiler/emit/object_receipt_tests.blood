@@ -72,25 +72,25 @@ test "object receipt round-trips a framed shard receipt and names its object" {
         ort_replace("$objs/obj_a.o", bytes.clone())?
         let receipts = ObjectReceipts.at(objs)
         let spec = ort_hash(70)
-        let receipt = ort_receipt(scope, ShardKind.FnShard { bucket: 3u8 }, spec, "shard_3", "obj_a.o", bytes.clone())
+        let receipt = ort_receipt(scope, ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, spec, "shard_3", "obj_a.o", bytes.clone())
         assert receipts.store(objs, receipt.clone())
-        match ObjectReceipts.load(receipts, obj_receipt_key(scope, ShardKind.FnShard { bucket: 3u8 }, spec)) {
+        match ObjectReceipts.load(receipts, obj_receipt_key(scope, ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, spec)) {
             Option.Some { value: got } => {
                 assert got.obj_name == "obj_a.o" && got.name == "shard_3"
                 assert got.obj_len == bytes.len() && got.obj_cas.eq(receipt.obj_cas)
                 assert got.spec_digest.eq(spec) && got.scope.eq(scope)
-                assert got.kind == 0u8 && got.bucket == 3u8
+                assert got.kind == 0u8 && got.bucket == 3u16
             }
             Option.None => assert false
         }
-        match receipts.ask(objs, scope, ShardKind.FnShard { bucket: 3u8 }, spec) {
+        match receipts.ask(objs, scope, ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, spec) {
             Option.Some { value: hit } => assert hit.1 == "$objs/obj_a.o"
             Option.None => assert false
         }
         // The same key with another bucket, kind or spec digest has no evidence.
-        assert receipts.ask(objs, scope, ShardKind.FnShard { bucket: 4u8 }, spec) is Option.None
+        assert receipts.ask(objs, scope, ShardKind.FnShard { bucket: ShardBucket.body(4u8) }, spec) is Option.None
         assert receipts.ask(objs, scope, ShardKind.GlueShard { bucket: 3u8 }, spec) is Option.None
-        assert receipts.ask(objs, scope, ShardKind.FnShard { bucket: 3u8 }, ort_hash(71)) is Option.None
+        assert receipts.ask(objs, scope, ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, ort_hash(71)) is Option.None
     }
 }
 
@@ -112,7 +112,7 @@ test "object receipts stored under Dev are reused under Test and stay isolated f
         let bytes = ort_bytes(11u64)
         ort_replace("$objs/obj_dev.o", bytes.clone())?
         let receipts = ObjectReceipts.at(objs)
-        let kind = ShardKind.FnShard { bucket: 5u8 }
+        let kind = ShardKind.FnShard { bucket: ShardBucket.body(5u8) }
         let spec = ort_hash(777)
         let receipt = ort_receipt(dev_scope, kind, spec, "shard_5", "obj_dev.o", bytes)
         assert receipts.store(objs, receipt)
@@ -199,10 +199,10 @@ test "object receipt keys separate target, purpose, compiler, flags, locate, rem
     assert !ort_scope(cc.clone(), blood.drive_core.EmitPurpose.Release, target.clone(), compiler.LocateMode.Off, true)?.eq(ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Lines, true)?)
 
     let spec = ort_hash(90)
-    let kind = ShardKind.FnShard { bucket: 2u8 }
+    let kind = ShardKind.FnShard { bucket: ShardBucket.body(2u8) }
     let key = obj_receipt_key(base, kind, spec)
     assert obj_receipt_key(base, kind, spec).eq(key)
-    assert !obj_receipt_key(base, ShardKind.FnShard { bucket: 3u8 }, spec).eq(key)
+    assert !obj_receipt_key(base, ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, spec).eq(key)
     assert !obj_receipt_key(base, ShardKind.ConstShard { bucket: 2u8 }, spec).eq(key)
     assert !obj_receipt_key(base, ShardKind.GlueShard { bucket: 2u8 }, spec).eq(key)
     assert !obj_receipt_key(base, ShardKind.RtShard, spec).eq(key)
@@ -329,7 +329,7 @@ test "object receipt publish fallback skips cached receipts when disallowed and 
             let _ = emit_receipt_accept_on_disk(std.os.Os.Windows, ReceiptMoveDest { receipts, objs_dir: objs, allow_receipt_fallback: false }, scope, kind, spec, dst, fresh.view_of(), 5)?
             false
         } catch {
-            EmitFault.Io { code, path } => code == 5 && path == dst
+            EmitFault.Io { op, code, path } => op is .Replace && code == 5 && path == dst
             err => fail err
         }
         assert bypass_rejected
@@ -347,7 +347,7 @@ test "object receipt publish fallback skips cached receipts when disallowed and 
             let _ = emit_receipt_accept_on_disk(std.os.Os.Windows, ReceiptMoveDest { receipts, objs_dir: objs, allow_receipt_fallback: true }, scope, kind, other_spec, dst, fresh.view_of(), 5)?
             false
         } catch {
-            EmitFault.Io { code, path } => code == 5 && path == dst
+            EmitFault.Io { op, code, path } => op is .Replace && code == 5 && path == dst
             err => fail err
         }
         assert unreceipted_rejected
@@ -357,7 +357,7 @@ test "object receipt publish fallback skips cached receipts when disallowed and 
             let _ = emit_receipt_accept_on_disk(std.os.Os.Windows, ReceiptMoveDest { receipts, objs_dir: objs, allow_receipt_fallback: true }, scope, kind, spec, "$objs/missing.o", on_disk.view_of(), 5)?
             false
         } catch {
-            EmitFault.Io { code, path } => code == 5 && path == "$objs/missing.o"
+            EmitFault.Io { op, code, path } => op is .Replace && code == 5 && path == "$objs/missing.o"
             err => fail err
         }
         assert missing_rejected
@@ -367,7 +367,7 @@ test "object receipt publish fallback skips cached receipts when disallowed and 
             let _ = emit_receipt_accept_on_disk(std.os.Os.Linux, ReceiptMoveDest { receipts, objs_dir: objs, allow_receipt_fallback: true }, scope, kind, spec, dst, on_disk.view_of(), 13)?
             false
         } catch {
-            EmitFault.Io { code, path } => code == 13 && path == dst
+            EmitFault.Io { op, code, path } => op is .Replace && code == 13 && path == dst
             err => fail err
         }
         assert linux_rejected
@@ -375,7 +375,7 @@ test "object receipt publish fallback skips cached receipts when disallowed and 
             let _ = emit_receipt_accept_on_disk(std.os.Os.MacOs, ReceiptMoveDest { receipts, objs_dir: objs, allow_receipt_fallback: true }, scope, kind, spec, dst, on_disk.view_of(), 13)?
             false
         } catch {
-            EmitFault.Io { code, path } => code == 13 && path == dst
+            EmitFault.Io { op, code, path } => op is .Replace && code == 13 && path == dst
             err => fail err
         }
         assert macos_rejected
@@ -567,7 +567,7 @@ test "object receipt keeps a shard's glue as one sealed content-addressed bundle
         let target = blood.drive_core.host_target_triple()
         let cc = ort_cc()?
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
-        let kind = ShardKind.FnShard { bucket: 5u8 }
+        let kind = ShardKind.FnShard { bucket: ShardBucket.body(5u8) }
         let spec = ort_hash(110)
         let bytes = ort_bytes(11u64)
         ort_replace("$objs/obj_d.o", bytes.clone())?
@@ -580,10 +580,11 @@ test "object receipt keeps a shard's glue as one sealed content-addressed bundle
         let nothing = ObjShardGlue { refs: [], defs: [], support: emit_glue_empty_support() }
         assert nothing.is_empty()
         let (key, frame) = obj_shard_glue_seal(bundle.clone())
-        // The frame is the 32-byte digest head and the packed bundle, written once.
-        let body = blood.codec.pack(bundle.clone())
+        // The frame is the 32-byte v2 digest head and the zstd-compressed packed bundle.
+        let plain = blood.codec.pack(bundle.clone())
+        let body = std.compress.zstd.compress(plain.view_of())
         assert frame.len() == OBJ_RECEIPT_HEAD_BYTES + body.len()
-        assert key.eq(blood.digest("k2.obj-receipt.shard-glue.v1", body.view_of()))
+        assert key.eq(blood.digest("blood.obj-receipt.shard-glue.v2", body.view_of()))
         let head: [u8; 32] = blood.hash_to_bytes(key)
         for i: u64 in 0..OBJ_RECEIPT_HEAD_BYTES { assert frame[i] == head[i] }
         // Two shards hoisting identical glue seal to one key.
@@ -591,7 +592,7 @@ test "object receipt keeps a shard's glue as one sealed content-addressed bundle
         assert again.eq(key)
         let receipts = ObjectReceipts.at(objs)
         let receipt = ObjReceipt {
-            scope, kind: 0u8, bucket: 5u8, spec_digest: spec, name: "shard_5", obj_name: "obj_d.o",
+            scope, kind: 0u8, bucket: 5u16, spec_digest: spec, name: "shard_5", obj_name: "obj_d.o",
             obj_len: bytes.len(), obj_cas: emit_obj_cas_digest(bytes.view_of()),
             glue_blob: Option.Some { value: key },
         }
@@ -668,7 +669,7 @@ test "a .k2r receipt frame is a 32-byte digest head and its body, refusing trunc
         let target = blood.drive_core.host_target_triple()
         let cc = ort_cc()?
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
-        let kind = ShardKind.FnShard { bucket: 6u8 }
+        let kind = ShardKind.FnShard { bucket: ShardBucket.body(6u8) }
         let spec = ort_hash(115)
         let bytes = ort_bytes(15u64)
         ort_replace("$objs/obj_f.o", bytes.clone())?
@@ -676,7 +677,7 @@ test "a .k2r receipt frame is a 32-byte digest head and its body, refusing trunc
         let frame = obj_receipt_frame(receipt.clone())
         let body = blood.codec.pack(receipt.clone())
         assert frame.len() == OBJ_RECEIPT_HEAD_BYTES + body.len()
-        let head: [u8; 32] = blood.hash_to_bytes(blood.digest("k2.obj-receipt.frame.v3", body.view_of()))
+        let head: [u8; 32] = blood.hash_to_bytes(blood.digest("k2.obj-receipt.frame.v4", body.view_of()))
         for i: u64 in 0..OBJ_RECEIPT_HEAD_BYTES { assert frame[i] == head[i] }
         for i: u64 in 0..body.len() { assert frame[OBJ_RECEIPT_HEAD_BYTES + i] == body[i] }
         match obj_receipt_parse(frame.clone()) {
@@ -777,8 +778,8 @@ priv fn ort_fn_plan(target: str, a: DirectFnUnit, b: DirectFnUnit) -> ShardPlan 
         target: target.clone(),
         nodes: [],
         shards: [
-            ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(400), members: [ort_fn_node(a)] },
-            ShardSpec { kind: ShardKind.FnShard { bucket: 1u8 }, spec_digest: ort_hash(401), members: [ort_fn_node(b)] },
+            ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(400), members: [ort_fn_node(a)] },
+            ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(1u8) }, spec_digest: ort_hash(401), members: [ort_fn_node(b)] },
             ShardSpec { kind: ShardKind.GlueShard { bucket: 0u8 }, spec_digest: blood.zero_hash(), members: [] },
         ],
     }
@@ -998,7 +999,7 @@ test "emit_receipt_shards recompiles only the one function bucket a corruption o
         // shard compiles alone.
         let a2 = ort_fn_unit("blood.demo.ort_a", 403u64, 99u64)?
         let plan2 = ShardPlan { shards: [
-            ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(410), members: [ort_fn_node(a2.clone())] },
+            ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(410), members: [ort_fn_node(a2.clone())] },
             plan.shards[1].clone(),
             plan.shards[2].clone(),
         ], ..plan.clone() }
@@ -1227,7 +1228,7 @@ test "glue receipt keys computed across PoolTasks match the serial keying bucket
             if i % 4u64 != 1u64 { sup_decls.insert(side.clone(), "declare void ${side}()") }
         }
         let nb = EMIT_GLUE_SHARD_COUNT.to_u64()
-        let specs: Vec<ShardSpec> = [ShardSpec { kind: ShardKind.FnShard { bucket: 3u8 }, spec_digest: blood.zero_hash(), members: [] }]
+        let specs: Vec<ShardSpec> = [ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(3u8) }, spec_digest: blood.zero_hash(), members: [] }]
         for b: u64 in 0..nb {
             specs.push(ShardSpec { kind: ShardKind.GlueShard { bucket: (nb - 1u64 - b).to_u8() }, spec_digest: blood.zero_hash(), members: [] })
         }
@@ -1305,8 +1306,8 @@ test "emit_receipt_shards zero-hit short-circuit, corpus release, and glue-misma
             target: target.clone(),
             nodes: [],
             shards: [
-                ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(710), members: [ort_fn_node(a.clone())] },
-                ShardSpec { kind: ShardKind.FnShard { bucket: 1u8 }, spec_digest: ort_hash(711), members: [ort_fn_node(b.clone())] },
+                ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(710), members: [ort_fn_node(a.clone())] },
+                ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(1u8) }, spec_digest: ort_hash(711), members: [ort_fn_node(b.clone())] },
                 rt_plan.shards[0].clone(),
                 rt_plan.shards[1].clone(),
             ],
@@ -1359,10 +1360,10 @@ test "emit_receipt_shards zero-hit short-circuit, corpus release, and glue-misma
         let rlp_check = emit_direct_plan_release_leaves(plan.clone(), mut inp)?
         let spec0 = emit_shard_spec_with_leaves(
             plan.shards[0].clone(),
-            rlp_check.digests_by_bucket.lookup(0u8) ?? [],
-            emit_direct_private_fnames(rlp_check.private_by_bucket.lookup(0u8) ?? []),
+            rlp_check.digests_by_bucket.lookup(ShardBucket.body(0u8)) ?? [],
+            emit_direct_private_fnames(rlp_check.private_by_bucket.lookup(ShardBucket.body(0u8)) ?? []),
         )
-        let key0 = obj_receipt_key(scope, ShardKind.FnShard { bucket: 0u8 }, spec0.spec_digest)
+        let key0 = obj_receipt_key(scope, ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec0.spec_digest)
         let Option.Some { value: orig0 } = receipts.load(key0) else { assert false; return }
         let bad0 = ObjReceipt { glue_blob: Option.Some { value: ort_hash(999) }, ..orig0 }
         assert receipts.publish(bad0)
@@ -1497,7 +1498,7 @@ test "ask and ask_many agree on every rejected header field and on valid matches
         emit_make_dir(objs)?
         emit_make_dir("$objs/sub")?
         let scope = ort_hash(500)
-        let kind = ShardKind.FnShard { bucket: 3u8 }
+        let kind = ShardKind.FnShard { bucket: ShardBucket.body(3u8) }
         let rt_kind = ShardKind.RtShard
         let bytes = ort_bytes(29u64)
         ort_replace("$objs/good.o", bytes.clone())?
@@ -1514,7 +1515,7 @@ test "ask and ask_many agree on every rejected header field and on valid matches
             (kind, ort_hash(5101), ObjReceipt { scope: ort_hash(501), spec_digest: ort_hash(5101), ..base.clone() }, false, false),
             (kind, ort_hash(5102), ObjReceipt { kind: obj_receipt_kind_tag(ShardKind.ConstShard { bucket: 3u8 }), spec_digest: ort_hash(5102), ..base.clone() }, false, false),
             (kind, ort_hash(5103), ObjReceipt { kind: 99u8, spec_digest: ort_hash(5103), ..base.clone() }, false, false),
-            (kind, ort_hash(5104), ObjReceipt { bucket: 4u8, spec_digest: ort_hash(5104), ..base.clone() }, false, false),
+            (kind, ort_hash(5104), ObjReceipt { bucket: 4u16, spec_digest: ort_hash(5104), ..base.clone() }, false, false),
             (kind, ort_hash(5105), ObjReceipt { spec_digest: ort_hash(9999), ..base.clone() }, false, false),
             (kind, ort_hash(5106), ObjReceipt { obj_name: "", spec_digest: ort_hash(5106), ..base.clone() }, false, false),
             (kind, ort_hash(5107), ObjReceipt { obj_name: ".", spec_digest: ort_hash(5107), ..base.clone() }, false, false),
@@ -1579,7 +1580,7 @@ test "publish_many lands every receipt's serial bytes across PoolTasks and keeps
         let count: u64 = OBJ_RECEIPT_PUBLISH_PAR_MIN * 2u64 + 3u64
         let rs: Vec<ObjReceipt> = []
         for i: u64 in 0..count {
-            rs.push(ort_receipt(scope, ShardKind.FnShard { bucket: i.to_u8() }, ort_hash(3000u64 + i), "s$i", "o$i.o", ort_bytes(i)))
+            rs.push(ort_receipt(scope, ShardKind.FnShard { bucket: ShardBucket.body(i.to_u8()) }, ort_hash(3000u64 + i), "s$i", "o$i.o", ort_bytes(i)))
         }
         assert obj_receipt_keys_distinct(rs.view_of())
         let got = par_r.publish_many(rs.view_of())
@@ -1587,7 +1588,7 @@ test "publish_many lands every receipt's serial bytes across PoolTasks and keeps
         for i: u64 in 0..count {
             assert got[i]
             assert ser_r.publish(rs[i])
-            let key = obj_receipt_key(scope, ShardKind.FnShard { bucket: i.to_u8() }, ort_hash(3000u64 + i))
+            let key = obj_receipt_key(scope, ShardKind.FnShard { bucket: ShardBucket.body(i.to_u8()) }, ort_hash(3000u64 + i))
             let want = ort_file_digest(obj_receipt_path(ser_r, key))
             assert !want.eq(blood.zero_hash())
             assert ort_file_digest(obj_receipt_path(par_r, key)).eq(want)
@@ -1623,7 +1624,7 @@ priv fn ort_gkey(i: u64) -> blood.Hash {
 
 priv fn ort_built(bucket: u8, move glue_defs: Vec<compiler.IrGlueDef>, move glue_refs: Vec<ParGlueRef>) -> DirectBuiltShard {
     DirectBuiltShard {
-        bucket, name: "shard_${bucket.to_u64()}", ir: "", bytes_hex: "", key: compiler.DefHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 },
+        bucket: ShardBucket.body(bucket), name: "shard_${bucket.to_u64()}", ir: "", bytes_hex: "", key: compiler.DefHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 },
         glue_digest: Option.None, glue_defs, glue_refs, glue_support: emit_glue_empty_support(), renders: 0u64,
     }
 }
@@ -1772,7 +1773,7 @@ priv fn ort_moves(root: str, n: u64, missing: u64) -> Vec<ReceiptObjMove> needs 
         } else { Option.None }
         if i != missing { ort_replace("$root/scratch/m$i.o", bytes)? }
         out.push(ReceiptObjMove {
-            kind: ShardKind.FnShard { bucket: i.to_u8() }, spec_digest: ort_hash(600u64 + i), unit_name: "m$i",
+            kind: ShardKind.FnShard { bucket: ShardBucket.body(i.to_u8()) }, spec_digest: ort_hash(600u64 + i), unit_name: "m$i",
             src: "$root/scratch/m$i.o", dst: "$root/objs/m$i.o", known,
         })
     }
@@ -1931,7 +1932,7 @@ test "per-build verified glue-blob set skips re-read on reuse and stays fail-clo
 
 priv fn ort_hit_slot(scope: blood.Hash, bucket: u8, glue_blob: Option<blood.Hash>) -> Option<(ObjReceipt, str)> {
     let r = ObjReceipt {
-        scope, kind: 0u8, bucket, spec_digest: ort_hash(800u64 + bucket.to_u64()),
+        scope, kind: 0u8, bucket: bucket.to_u16(), spec_digest: ort_hash(800u64 + bucket.to_u64()),
         name: "shard_${bucket.to_u64()}", obj_name: "s${bucket.to_u64()}.o",
         obj_len: 16u64, obj_cas: ort_hash(900u64 + bucket.to_u64()), glue_blob,
     }
@@ -1973,26 +1974,26 @@ test "emit_receipt_merge_hit_glues deduplicates, prefetches across PoolTasks det
         // Duplicate valid key (0 and 1 share keys[0]), remaining distinct valid keys, None,
         // two shards sharing `miss_key`, and one shard naming the bit-flipped `bad_key`.
         let b: u64 = 0u64
-        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
         base_ans.push(ort_hit_slot(scope, b.to_u8(), Option.Some { value: keys[0] }))
         b += 1u64
         for i: u64 in 0..n_valid {
-            shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+            shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
             base_ans.push(ort_hit_slot(scope, b.to_u8(), Option.Some { value: keys[i] }))
             b += 1u64
         }
-        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
         base_ans.push(ort_hit_slot(scope, b.to_u8(), Option<blood.Hash>.None))
         b += 1u64
-        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
         base_ans.push(ort_hit_slot(scope, b.to_u8(), Option.Some { value: miss_key }))
         let miss_a = b
         b += 1u64
-        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
         base_ans.push(ort_hit_slot(scope, b.to_u8(), Option.Some { value: miss_key }))
         let miss_b = b
         b += 1u64
-        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: b.to_u8() }, spec_digest: ort_hash(b), members: [] })
+        shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(b.to_u8()) }, spec_digest: ort_hash(b), members: [] })
         base_ans.push(ort_hit_slot(scope, b.to_u8(), Option.Some { value: bad_key }))
         let miss_c = b
 
@@ -2017,7 +2018,7 @@ test "emit_receipt_merge_hit_glues deduplicates, prefetches across PoolTasks det
 
         // A bundle whose `refs[0].def` does not match its packed body triggers cold fallback (`false`).
         let (forged_key, _ff) = ort_publish_one_glue(receipts, 0u64, "@ort_g0", ort_hash(9999u64), "")
-        let f_shards: Vec<ShardSpec> = [ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(1u64), members: [] }]
+        let f_shards: Vec<ShardSpec> = [ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(1u64), members: [] }]
         let f_ans: Vec<Option<(ObjReceipt, str)>> = [ort_hit_slot(scope, 0u8, Option.Some { value: forged_key })]
         let f_pool = GluePool {}; let f_refs = Map.new<str, blood.Hash>(); let f_ver = Map.new<blood.Hash, str>()
         let f_miss: Vec<u64> = []; let f_bd = blood.drive_core.EmitProfile {}
@@ -2033,8 +2034,8 @@ test "emit_receipt_merge_hit_glues deduplicates, prefetches across PoolTasks det
         let alt_hash = emit_glue_def_key(alt_raw.view_of())
         let (alt_key, _af) = ort_publish_one_glue(receipts, 77u64, "@ort_g0", alt_hash, "")
         let c_shards: Vec<ShardSpec> = [
-            ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(1u64), members: [] },
-            ShardSpec { kind: ShardKind.FnShard { bucket: 1u8 }, spec_digest: ort_hash(2u64), members: [] },
+            ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(1u64), members: [] },
+            ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(1u8) }, spec_digest: ort_hash(2u64), members: [] },
         ]
         let c_ans: Vec<Option<(ObjReceipt, str)>> = [
             ort_hit_slot(scope, 0u8, Option.Some { value: keys[0] }),
@@ -2063,8 +2064,8 @@ test "shard_history skips load and save on warm all-hit and unchanged-plan misse
             target: target.clone(),
             nodes: [],
             shards: [
-                ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(820u64), members: [ort_fn_node(a.clone())] },
-                ShardSpec { kind: ShardKind.FnShard { bucket: 1u8 }, spec_digest: ort_hash(821u64), members: [ort_fn_node(b.clone())] },
+                ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(820u64), members: [ort_fn_node(a.clone())] },
+                ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(1u8) }, spec_digest: ort_hash(821u64), members: [ort_fn_node(b.clone())] },
                 rt_plan.shards[0].clone(),
                 rt_plan.shards[1].clone(),
             ],
@@ -2084,12 +2085,12 @@ test "shard_history skips load and save on warm all-hit and unchanged-plan misse
         assert saved1.len() == 2u64
 
         // Replacing `hist` with a sentinel 1-row file: warm all-hit leaves it untouched (no rewrite).
-        let sentinel = ShardHistoryRow { bucket: 99u8, spec: ort_hash(1u64), names: ort_hash(2u64) }
+        let sentinel = ShardHistoryRow { bucket: ShardBucket.body(99u8), spec: ort_hash(1u64), names: ort_hash(2u64) }
         assert shard_history_save(hist, [sentinel])
         let r2 = emit_receipt_shards(plan.clone(), mut inp.clone(), receipts)?
         assert r2.hits == 4u64 && r2.misses == 0u64
         let after_warm = shard_history_load(hist) ?? []
-        assert after_warm.len() == 1u64 && after_warm[0].bucket == 99u8
+        assert after_warm.len() == 1u64 && after_warm[0].bucket == ShardBucket.body(99u8)
 
         // Deleting `hist`: warm all-hit repopulates it when absent.
         std.os.unlink_quiet(hist)
@@ -2110,7 +2111,7 @@ test "shard_history skips load and save on warm all-hit and unchanged-plan misse
 
         // Changing bucket 0's spec digest (same member names) charges `miss_edited` and updates history.
         let edited_plan = plan.clone()
-        edited_plan.shards[0] = ShardSpec { kind: ShardKind.FnShard { bucket: 0u8 }, spec_digest: ort_hash(829u64), members: plan.shards[0].members.clone() }
+        edited_plan.shards[0] = ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, spec_digest: ort_hash(829u64), members: plan.shards[0].members.clone() }
         let r5 = emit_receipt_shards(edited_plan, mut inp, receipts)?
         assert r5.misses == 1u64 && r5.breakdown.miss_edited == 1u64
         let updated = shard_history_load(hist) ?? []
@@ -2192,15 +2193,19 @@ test "obj_receipt_glue_valid matches read_shard_glue on sealed malformed and una
         assert obj_receipt_glue_valid(obj_receipt_glue_path(receipts, empty_key), empty_key)
         assert receipts.read_shard_glue(empty_key) is Option.Some { .. }
 
-        // Sealed invalid payload that fails `unpack_bytes<ObjShardGlue>`.
-        let bogus_body: Vec<u8> = [0xffu8, 0xffu8, 0xffu8]
-        let (bogus_key, bogus_frame) = ort_seal_raw_glue(bogus_body.view_of())
+        // Sealed raw (non-zstd) payload and zstd-compressed payload failing `unpack_bytes`.
+        let bogus_body: Vec<u8> = [0xff, 0xff, 0xff]
+        let (raw_bogus_key, raw_bogus_frame) = ort_seal_raw_glue(bogus_body.view_of())
+        ort_assert_glue_rejected(receipts, good_key, good_frame, raw_bogus_key, raw_bogus_frame)?
+        let bogus_zstd = std.compress.zstd.compress(bogus_body.view_of())
+        let (bogus_key, bogus_frame) = ort_seal_raw_glue(bogus_zstd.view_of())
         ort_assert_glue_rejected(receipts, good_key, good_frame, bogus_key, bogus_frame)?
 
-        // Sealed valid body with a trailing byte appended.
-        let trailing_body = blood.codec.pack(good)
-        trailing_body.push(0u8)
-        let (trail_key, trail_frame) = ort_seal_raw_glue(trailing_body.view_of())
+        // Sealed zstd-compressed valid body with a trailing byte appended before compression.
+        let trailing_plain = blood.codec.pack(good)
+        trailing_plain.push(0)
+        let trailing_zstd = std.compress.zstd.compress(trailing_plain.view_of())
+        let (trail_key, trail_frame) = ort_seal_raw_glue(trailing_zstd.view_of())
         ort_assert_glue_rejected(receipts, good_key, good_frame, trail_key, trail_frame)?
 
         // Sealed bundle with mismatched `refs`/`defs` length.
@@ -2228,6 +2233,251 @@ test "obj_receipt_glue_valid matches read_shard_glue on sealed malformed and una
             assert obj_receipt_glue_valid(good_path, good_key)
             assert receipts.read_shard_glue(good_key) is Option.Some { .. }
         }
+    }
+}
+
+priv fn ort_zstd_sample_bundle() -> ObjShardGlue {
+    let body_text = "entry:\n"
+    for _ in 0..2000 {
+        body_text.push("  %v = add i64 1, 2\n")
+    }
+    body_text.push("  ret i32 0\n}\n")
+    let def = compiler.ir_glue_def(
+        compiler.IrGlueHead { sym: "@ort_zstd", ret: "i32", params: [] },
+        body_text, true, [], [],
+    )
+    let def_packed = blood_core.packed(def.clone())
+    let def_ref = ParGlueRef {
+        sym: "@ort_zstd",
+        def: emit_glue_def_key(def_packed.view_of()),
+    }
+    ObjShardGlue { refs: [def_ref], defs: [def], support: emit_glue_empty_support() }
+}
+
+priv fn ort_zstd_receipts(
+    dir: str,
+    leaf: str,
+) -> ObjectReceipts needs { std.os.Libc } fails { EmitFault } {
+    let objs = "$dir/$leaf"
+    emit_make_dir(objs)?
+    let receipts = ObjectReceipts.at(objs)
+    assert receipts.ensure_dir()
+    receipts
+}
+
+test "shard glue .k2g compresses at least 3x, round-trips, and copies via re-seal" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-rt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let dest_receipts = ort_zstd_receipts(dir, "dest-objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+        assert frame.len() * 3 <= plain.len()
+        assert receipts.publish_shard_glue(key, frame.view_of())
+        let .Some(loaded) = receipts.read_shard_glue(key) else { assert false; return }
+        assert blood.codec.pack(loaded) == plain
+        assert emit_receipt_copy_glue_verified(receipts, dest_receipts, key)
+        assert dest_receipts.read_shard_glue(key) is .Some
+    }
+}
+
+test "shard glue .k2g misses legacy v1 without unlinking and rejects raw v2 bodies" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-v1")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+        let v1_frame = obj_receipt_frame_head()
+        v1_frame.push_bytes(plain.view_of())
+        let v1_key = obj_receipt_seal("k2.obj-receipt.shard-glue.v1", mut v1_frame)
+        let v1_path = obj_receipt_glue_path(receipts, v1_key)
+        ort_replace(v1_path, v1_frame)?
+        assert !obj_receipt_glue_valid(v1_path, v1_key)
+        assert receipts.read_shard_glue(v1_key) is .None
+        assert std.os.exists(v1_path)?
+        let (raw_v2_key, raw_v2_frame) = ort_seal_raw_glue(plain.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, raw_v2_key, raw_v2_frame)?
+    }
+}
+
+test "shard glue .k2g rejects invalid zstd windows, sizes, and dictionary headers" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-hdr")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let bundle = ort_zstd_sample_bundle()
+        let plain = blood.codec.pack(bundle.clone())
+        let (key, frame) = obj_shard_glue_seal(bundle)
+
+        let wide_encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+            window_log: 23, checksum: true, content_size: .Some(plain.len()),
+        })
+        let wide_body: Vec<u8> = []
+        wide_encoder.push(plain.view_of(), mut wide_body)
+        wide_encoder.finish(mut wide_body)?
+        let wide_header = std.compress.zstd.inspect_frame_header(wide_body.view_of())?
+        assert wide_header.window == (1u64 << 23)
+        let (wide_key, wide_frame) = ort_seal_raw_glue(wide_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, wide_key, wide_frame)?
+
+        let unsized_encoder = std.compress.zstd.Encoder.new()
+        let unsized_body: Vec<u8> = []
+        unsized_encoder.push(plain.view_of(), mut unsized_body)
+        unsized_encoder.finish(mut unsized_body)?
+        let unsized_header = std.compress.zstd.inspect_frame_header(unsized_body.view_of())?
+        assert unsized_header.content_size is .None
+        let (unsized_key, unsized_frame) = ort_seal_raw_glue(unsized_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, unsized_key, unsized_frame)?
+
+        // Insert a 1-byte dict_id = 1 into the otherwise valid, checksummed single-segment frame
+        // so rejection isolates dictionary refusal rather than length mismatch or unpack failure.
+        let good_body = frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..frame.len()]
+        let good_header = std.compress.zstd.inspect_frame_header(good_body)?
+        assert good_header.single_segment
+        assert (good_body[4] & 0x03u8) == 0u8
+        let dict_body: Vec<u8> = Vec.with_capacity(good_body.len() + 1)
+        dict_body.push_bytes(good_body[0..4])
+        dict_body.push(good_body[4] | 0x01u8)
+        dict_body.push(0x01u8)
+        dict_body.push_bytes(good_body[5..good_body.len()])
+        let (dict_header, dict_len) = std.compress.zstd.scan_frame(dict_body.view_of())?
+        assert dict_len == dict_body.len()
+        assert dict_header.dict_id == 1
+        let .Some(dict_size) = dict_header.content_size else { assert false; return }
+        assert dict_size == plain.len()
+        let dict_res = try std.compress.zstd.decompress(dict_body.view_of(), plain.len())
+        assert dict_res is .Err(.UnsupportedDict)
+        assert obj_receipt_glue_decode(dict_body.view_of()) is .None
+        let (dict_key, dict_frame) = ort_seal_raw_glue(dict_body.view_of())
+        ort_assert_glue_rejected(receipts, key, frame, dict_key, dict_frame)?
+
+        // In order: zero content_size, oversized content_size (64 MiB + 1 and 4 GiB), and
+        // declared/actual content_size mismatch.
+        let bad_headers: Vec<Vec<u8>> = [
+            std.compress.zstd.compress([]),
+            // 64 MiB + 1 (0x0400_0001), window_log = 22 (0x60), empty last raw block.
+            [0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x60, 0x01, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00],
+            // 4 GiB (0x1_0000_0000), window_log = 22 (0x60), empty last raw block.
+            [0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x60, 0, 0, 0, 0, 1, 0, 0, 0, 0x01, 0x00, 0x00],
+            // Declared content_size = 16, actual decoded payload = 0.
+            [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x01, 0x00, 0x00],
+        ]
+        for bad_body in bad_headers {
+            let (_, scanned_len) = std.compress.zstd.scan_frame(bad_body.view_of())?
+            assert scanned_len == bad_body.len()
+            assert obj_receipt_glue_decode(bad_body.view_of()) is .None
+            let (bad_key, bad_frame) = ort_seal_raw_glue(bad_body.view_of())
+            ort_assert_glue_rejected(receipts, key, frame, bad_key, bad_frame)?
+        }
+    }
+}
+
+test "shard glue .k2g rejects truncated, bad-checksum, and multi-frame zstd bodies" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-bounds")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let (key, frame) = obj_shard_glue_seal(ort_zstd_sample_bundle())
+        let good_body: Vec<u8> = []
+        good_body.push_bytes(frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..frame.len()])
+        let truncated = ort_prefix(good_body.clone(), good_body.len() - 1)
+        let bad_checksum = ort_flip(good_body.clone(), good_body.len() - 1)
+        let with_trailing = good_body.clone()
+        with_trailing.push(0)
+        let with_skippable = good_body.clone()
+        with_skippable.push_bytes([0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0])
+        let with_second = good_body.clone()
+        with_second.push_bytes(std.compress.zstd.compress([]).view_of())
+        for mutated in [truncated, bad_checksum, with_trailing, with_skippable, with_second] {
+            let (bad_key, bad_frame) = ort_seal_raw_glue(mutated.view_of())
+            ort_assert_glue_rejected(receipts, key, frame, bad_key, bad_frame)?
+        }
+    }
+}
+
+test "shard glue .k2g above 4 MiB uses a 4 MiB window and rejects single-segment" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-big")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let chunk = "  %tmp = add i64 123456789, 987654321\n"
+        let big_text = chunk.clone()
+        while big_text.len() <= OBJ_RECEIPT_GLUE_MAX_WINDOW {
+            big_text.push(big_text.clone())
+        }
+        let big_def = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "@ort_big", ret: "void", params: [] },
+            big_text, true, [], [],
+        )
+        let big_bundle = ObjShardGlue {
+            refs: [ParGlueRef { sym: "@ort_big", def: ort_hash(701) }],
+            defs: [big_def],
+            support: emit_glue_empty_support(),
+        }
+        let big_plain = blood.codec.pack(big_bundle.clone())
+        assert big_plain.len() > OBJ_RECEIPT_GLUE_MAX_WINDOW
+        let (big_key, big_frame) = obj_shard_glue_seal(big_bundle)
+        let big_header = std.compress.zstd.inspect_frame_header(
+            big_frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..big_frame.len()],
+        )?
+        assert !big_header.single_segment
+        assert big_header.window == OBJ_RECEIPT_GLUE_MAX_WINDOW
+        assert receipts.publish_shard_glue(big_key, big_frame.view_of())
+        let .Some(big_back) = receipts.read_shard_glue(big_key) else { assert false; return }
+        assert blood.codec.pack(big_back) == big_plain
+
+        // Rewrite the same valid, checksummed >4 MiB frame to single-segment (drop the 1-byte
+        // window descriptor and set bit 5 of FHD) so rejection isolates the 4 MiB window cap.
+        let big_body = big_frame.view_of()[OBJ_RECEIPT_HEAD_BYTES..big_frame.len()]
+        assert big_body[4] == 0x84u8
+        assert big_body[5] == 0x60u8
+        let single_seg: Vec<u8> = Vec.with_capacity(big_body.len() - 1)
+        single_seg.push_bytes(big_body[0..4])
+        single_seg.push(0xA4u8)
+        single_seg.push_bytes(big_body[6..big_body.len()])
+        let (ss_header, ss_len) = std.compress.zstd.scan_frame(single_seg.view_of())?
+        assert ss_len == single_seg.len()
+        assert ss_header.single_segment
+        assert ss_header.window == big_plain.len()
+        assert ss_header.window > OBJ_RECEIPT_GLUE_MAX_WINDOW
+        let ss_decoded = std.compress.zstd.decompress(single_seg.view_of(), big_plain.len())?
+        assert ss_decoded == big_plain
+        assert obj_receipt_glue_decode(single_seg.view_of()) is .None
+        let (ss_key, ss_frame) = ort_seal_raw_glue(single_seg.view_of())
+        ort_assert_glue_rejected(receipts, big_key, big_frame, ss_key, ss_frame)?
+    }
+}
+
+test "shard glue .k2g packing past OBJ_RECEIPT_MAX_BYTES returns an empty refused frame" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("ort-k2g-huge")?
+        defer { std.os.remove_all(dir) ?? () }
+        let receipts = ort_zstd_receipts(dir, "objs")?
+        let huge_bytes = Vec.filled(OBJ_RECEIPT_MAX_BYTES + 1, 0x61u8)
+        let huge_text = std.Vec.into_str(move huge_bytes)?
+        let huge_def = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "@ort_huge", ret: "void", params: [] },
+            huge_text, true, [], [],
+        )
+        let huge_bundle = ObjShardGlue {
+            refs: [ParGlueRef { sym: "@ort_huge", def: ort_hash(702) }],
+            defs: [huge_def],
+            support: emit_glue_empty_support(),
+        }
+        let (huge_key, huge_frame) = obj_shard_glue_seal(huge_bundle)
+        assert huge_frame.len() == 0
+        assert !receipts.publish_shard_glue(huge_key, huge_frame.view_of())
+        assert !std.os.exists(obj_receipt_glue_path(receipts, huge_key))?
     }
 }
 
@@ -2319,9 +2569,9 @@ test "emit_ensure_real_dir creates real roots and refuses empty, file, symlink, 
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
 
         // Windows cache overrides trim trailing separators even when the host is POSIX.
-        assert emit_host_obj_cache_dir_for_host("C:\\cache\\objs\\", "C:\\LA", "", "", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\cache\\objs" }
-        assert emit_host_obj_cache_dir_for_host("C:\\Users\\dev\\\\", "C:\\LA", "", "", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\Users\\dev" }
-        assert emit_host_obj_cache_dir_for_host("", "", "C:\\Users\\dev\\\\", "/home/dev", blood.drive_core.PathStyle.Windows) == Option.Some { value: "C:\\Users\\dev\\.cache\\blood\\objs" }
+        assert emit_host_obj_cache_select("C:\\cache\\objs\\", blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\LA" }) is .Override("C:\\cache\\objs")
+        assert emit_host_obj_cache_select("C:\\Users\\dev\\\\", blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\LA" }) is .Override("C:\\Users\\dev")
+        assert emit_host_obj_cache_select("", blood.host.CacheEnv { flavor: .Windows, user_profile: "C:\\Users\\dev\\\\", home: "/home/dev" }) is .Default { dir: "C:\\Users\\dev\\.cache\\blood\\objs", .. }
 
         // Creates a missing nested root and returns a live directory descriptor.
         let nested = "$dir/a/b/objs"
@@ -2541,7 +2791,7 @@ test "host object receipts publish, materialize into a fresh slot, and fail clos
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
         let local = ObjectReceipts.at(objs)
         assert local.ensure_dir()
-        let fn_kind = ShardKind.FnShard { bucket: 0u8 }
+        let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0u8) }
         let glue_kind = ShardKind.GlueShard { bucket: 0u8 }
         let backing_kind = ShardKind.ConstShard { bucket: 1u8 }
         let skip_kind = ShardKind.ConstShard { bucket: 2u8 }
@@ -2763,7 +3013,7 @@ test "host receipt materialize heals corrupt local objects with verified bytes a
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
         let local = ObjectReceipts.at(objs)
         assert local.ensure_dir()
-        let fn_kind = ShardKind.FnShard { bucket: 0u8 }
+        let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0u8) }
         let spec_fn = ort_hash(610u64)
         let fn_bytes = ort_bytes(61u64)
         let fn_cas = emit_obj_cas_digest(fn_bytes.view_of())
@@ -2824,7 +3074,7 @@ test "host-tier glue and receipt damage is refused then replaced atomically" {
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
         let local = ObjectReceipts.at(objs)
         assert local.ensure_dir()
-        let fn_kind = ShardKind.FnShard { bucket: 0u8 }
+        let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0u8) }
         let glue_kind = ShardKind.GlueShard { bucket: 0u8 }
         let spec_fn = ort_hash(650u64)
         let spec_glue = ort_hash(651u64)
@@ -2922,7 +3172,7 @@ test "host-tier guards: corrupt flag, missing dirs, empty publish, same real dir
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
         let local = ObjectReceipts.at(objs)
         assert local.ensure_dir()
-        let fn_kind = ShardKind.FnShard { bucket: 0u8 }
+        let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0u8) }
         let spec_fn = ort_hash(620u64)
         let fn_bytes = ort_bytes(62u64)
         let fn_cas = emit_obj_cas_digest(fn_bytes.view_of())
@@ -3021,11 +3271,11 @@ test "emit_receipt_publish_batch keeps only in-process rendered receipts for hos
             EmittedUnit { name: "u_fresh", ir: "", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "hex_fresh", shared: [], rendered_in_process: true },
             EmittedUnit { name: "u_cached", ir: "", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "hex_cached", shared: [], rendered_in_process: false },
         ]
-        let kinds: Vec<ShardKind> = [ShardKind.FnShard { bucket: 0u8 }, ShardKind.ConstShard { bucket: 1u8 }]
+        let kinds: Vec<ShardKind> = [ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, ShardKind.ConstShard { bucket: 1u8 }]
         let specs: Vec<Option<blood.Hash>> = [Option.Some { value: ort_hash(801u64) }, Option.Some { value: ort_hash(802u64) }]
         let obj_digests = Map.new<str, (u64, blood.Hash)>()
         let backing_paths = Map.new<str, str>()
-        let built_at = Map.new<u8, u64>()
+        let built_at = Map.new<ShardBucket, u64>()
         let glue_keys: Vec<Option<blood.Hash>> = []
         let written_glue = Set.new<blood.Hash>()
         let plain_cc = cc.clone()
@@ -3044,7 +3294,7 @@ test "emit_receipt_publish_batch keeps only in-process rendered receipts for hos
         let host_rcpts = ObjectReceipts.at(host)
         assert emit_regular_file_present("$host/$fresh_name", true)
         assert !std.os.exists("$host/$cached_name")?
-        assert emit_regular_file_present(obj_receipt_path(host_rcpts, obj_receipt_key(scope, ShardKind.FnShard { bucket: 0u8 }, ort_hash(801u64))), true)
+        assert emit_regular_file_present(obj_receipt_path(host_rcpts, obj_receipt_key(scope, ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, ort_hash(801u64))), true)
         assert !std.os.exists(obj_receipt_path(host_rcpts, obj_receipt_key(scope, ShardKind.ConstShard { bucket: 1u8 }, ort_hash(802u64))))?
     }
 }
@@ -3099,7 +3349,7 @@ test "corrupt host object is refused, recompiled and healed on a fresh slot with
         ort_replace("$dup_objs/odup.o", b1)?
         let d_scope = ort_hash(9101)
         let r_ok = ObjReceipt {
-            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u8,
+            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u16,
             spec_digest: ort_hash(9102), name: "rt", obj_name: "odup.o",
             obj_len: b1.len(), obj_cas: emit_obj_cas_digest(b1.view_of()), glue_blob: Option.None,
         }
@@ -3153,7 +3403,7 @@ test "corrupt host object is refused, recompiled and healed on a fresh slot with
         // Zero-length-only publish batch does not create the host directory.
         let z_host = "$dir/zero-host"
         let r_zero = ObjReceipt {
-            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u8,
+            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u16,
             spec_digest: ort_hash(9104), name: "rt", obj_name: "ozero.o",
             obj_len: 0u64, obj_cas: emit_obj_cas_digest([]), glue_blob: Option.None,
         }
@@ -3213,7 +3463,7 @@ test "corrupt host object is refused, recompiled and healed on a fresh slot with
         let bl_rcpts = ObjectReceipts.at(b_local)
         assert bl_rcpts.ensure_dir()
         assert bl_rcpts.publish(ObjReceipt {
-            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u8,
+            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u16,
             spec_digest: b_spec, name: "rt", obj_name: b_name.clone(),
             obj_len: b1.len(), obj_cas: emit_obj_cas_digest(b1.view_of()), glue_blob: Option.None,
         })
@@ -3224,7 +3474,7 @@ test "corrupt host object is refused, recompiled and healed on a fresh slot with
         assert bh_rcpts.ensure_dir()
         ort_replace("$b_host/oback.o", b2)?
         assert bh_rcpts.publish(ObjReceipt {
-            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u8,
+            scope: d_scope, kind: obj_receipt_kind_tag(ShardKind.RtShard), bucket: 0u16,
             spec_digest: b_spec, name: "rt", obj_name: "oback.o",
             obj_len: b1.len(), obj_cas: emit_obj_cas_digest(b1.view_of()), glue_blob: Option.None,
         })
@@ -3647,7 +3897,7 @@ test "pgo report merge joins idempotently, deduplicates, saturates and formats t
     let msg = emit_format_pgo_report(rt)
     assert msg.starts_with("warning: pgo: 7 stale fn(s) [llvm discard bound: up to 28 count], 1 live fn(s) unprofiled across 1/1 unit(s) (coverage: provenance unknown)\n")
     assert msg.contains("  top stale: s6 (up to 7), s5 (up to 6), s4 (up to 5), s3 (up to 4), s2 (up to 3) (+2 more)\n")
-    assert msg.contains("  re-collect with --pgo=generate, merge with llvm-profdata, and pass --pgo=use\n")
+    assert msg.contains("  re-collect with --pgo=generate, merge with the compiler's matching llvm-profdata (e.g. `xcrun llvm-profdata` for Apple clang on macOS), and pass --pgo=use\n")
     assert !msg.contains("s1 (up to")
 
     let from_errs = emit_pgo_report_from_stderrs([
@@ -3742,7 +3992,7 @@ test "pgo host tier publish and ask_many require valid sealed notes" {
         let scope = ort_scope(cc, blood.drive_core.EmitPurpose.Release, target, compiler.LocateMode.Off, false)?
         let local = ObjectReceipts.at(objs)
         assert local.ensure_dir()
-        let fn_kind = ShardKind.FnShard { bucket: 0u8 }
+        let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0u8) }
         let spec_fn = ort_hash(750u64)
         let pk = ort_hash(751u64)
         let obj_name = blob_name(BlobKind.Obj, pk)
