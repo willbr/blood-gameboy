@@ -1,6 +1,6 @@
 /// Experimental BIR -> SM83 (Game Boy) lowering, written as RGBDS assembly.
 ///
-/// One function at a time: `u8`/`u16` locals, structs, tuples and fixed arrays, loops, compares,
+/// One function at a time: 8- and 16-bit locals, signed or not, structs, tuples and fixed arrays, loops, compares,
 /// arithmetic, shifts and calls. Scalar locals live in BC and DE, most used first, then in HRAM; the rest
 /// in WRAM ([[Sm83.place]]). A and HL are scratch. A `u64`, which every index is, keeps 16 bits, and a
 /// sum, difference or product that needs more traps. Anything else is a `BodyGap`, never wrong code.
@@ -72,6 +72,7 @@ priv struct Sm83 {
     priv handlers: Vec<(u64, str)>
     priv types: Vec<BirTypeNode>
     priv structs: Vec<UnitStructDef>
+    priv reg_types: Vec<u32>
     /// The scalar locals a call gets as `mut`: each is in HRAM, and a read of one copies it.
     priv lent: Vec<bool>
     priv mems: Vec<SmMem>
@@ -96,8 +97,8 @@ priv fn sm_width(types: Vec<BirTypeNode>, ty: u32) -> u64 fails { BodyGap } {
         .Unit => 0
         .Bool => 1
         .Scalar { scalar } => match scalar {
-            .U8 => 1
-            .U16 => 2
+            .U8 | .I8 => 1
+            .U16 | .I16 => 2
             .U64 => 2
             _ => fail sm_gap("scalar ${scalar_spelling(scalar)}")
         }
@@ -823,13 +824,14 @@ priv fn Sm83.bump(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32, dst: u32, insts
     if src != dst || place.root != slot || place.projections.len() != 0 { return false }
     if s.last[dst.to_u64()] > at + 1 || s.outlived(slot, at + 1) { return false }
     let checked = op is .IntAddChecked
+    let signed = s.signed_type(dst)
     match s.homes[slot.to_u64()] {
-        .Byte(b) => { s.writes[b.to_u64()] = true; s.op("inc ${sm_byte_name(b)}"); if checked { s.trap_if("z", "overflow") } }
+        .Byte(b) => { s.writes[b.to_u64()] = true; s.op("inc ${sm_byte_name(b)}"); if checked { if signed { s.op("ld a, ${sm_byte_name(b)}"); s.op("cp 128") }; s.trap_if("z", "overflow") } }
         .Pair(p) => {
             s.writes[(p * 2).to_u64()] = true
             s.writes[(p * 2 + 1).to_u64()] = true
             s.op("inc ${sm_pair_name(p)}")
-            if checked { s.op("ld a, ${sm_byte_name(p * 2)}"); s.op("or ${sm_byte_name(p * 2 + 1)}"); s.trap_if("z", "overflow") }
+            if checked { s.op("ld a, ${sm_byte_name(p * 2)}"); if signed { s.op("xor 128") }; s.op("or ${sm_byte_name(p * 2 + 1)}"); s.trap_if("z", "overflow") }
         }
         _ => return false
     }
@@ -861,6 +863,7 @@ priv fn Sm83.binary(mut s: Sm83, dst: u32, width: u64, op: BirBinOp, lhs: u32, r
         .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap | .RotateLeft | .RotateRight => { s.shift(dst, word, op, lhs, rhs)?; return }
         _ => fail sm_gap("binary operator")
     }
+    if checked && s.signed_type(lhs) { s.signed_sum(dst, word, op is .IntSubChecked, lhs, rhs)?; return }
     let commutes = name != "sub"
     if word {
         if name == "add a," {
@@ -907,6 +910,147 @@ priv fn Sm83.binary(mut s: Sm83, dst: u32, width: u64, op: BirBinOp, lhs: u32, r
     s.produce(dst)
 }
 
+/// `bits` as the byte or word kept for a `ty`: a negative number's low bits, or None for a `u64` past 65535.
+priv fn sm_pattern(types: Vec<BirTypeNode>, ty: u32, bits: u64) -> Option<u64> {
+    match types[ty.to_u64()] {
+        .Scalar { scalar: .I8 } => .Some(bits & 255)
+        .Scalar { scalar: .I16 } => .Some(bits & 65535)
+        _ => if bits > 65535 { .None } else { .Some(bits) }
+    }
+}
+
+priv fn Sm83.signed_type(s: Sm83, r: u32) -> bool { s.types[s.reg_types[r.to_u64()].to_u64()] is .Scalar { scalar: .I8 | .I16 } }
+
+/// Whether `a` or `b`, of one type, can be negative: two `i16`s that are each a widened byte cannot.
+/// Their difference or product still can leave the range, so those go by [[Sm83.signed_type]].
+priv fn Sm83.signed(s: Sm83, a: u32, b: u32) -> bool {
+    match s.types[s.reg_types[a.to_u64()].to_u64()] {
+        .Scalar { scalar: .I8 } => true
+        .Scalar { scalar: .I16 } => s.is_word(a) || s.is_word(b)
+        _ => false
+    }
+}
+
+/// Carry = the sign the carry, `a` and `b` make together. After `a - b` that is `a < b` for signed
+/// numbers; with the result `also` in it, after a sum or a difference, it is overflow. `a` and `b` are
+/// not in A or HL, unless `held` names where `b` is; the carry is that of their byte `half`.
+priv fn Sm83.sign_carry(mut s: Sm83, a: u32, b: u32, half: u64, held: Option<str>, also: Option<str>) fails { BodyGap } {
+    s.op("rra")
+    if also is .Some(t) { s.op("xor $t") }
+    if held is .Some(t) { s.op("xor $t") }
+    let cells: Vec<u32> = []
+    let rest: Vec<u32> = if held is .Some(_) { [a] } else { [a, b] }
+    for r in rest {
+        if s.val(r) is .Const(k) { if (k >> (half * 8).to_u32()) & 128 != 0 { s.op("xor 128") }; continue }
+        match s.half(r, half)? { .Some(t) => if t != "0" { s.op("xor $t") }, .None => cells.push(r) }
+    }
+    if cells.len() > 0 {
+        if also is .Some(_) { s.op("push hl") }
+        for r in cells {
+            let c = s.cell_of(r)?
+            let m = s.at(c + half)
+            s.op("ld hl, $m"); s.op("xor [hl]")
+        }
+        if also is .Some(_) { s.op("pop hl") }
+    }
+    s.op("add a, a")
+}
+
+/// A checked signed sum or difference.
+priv fn Sm83.signed_sum(mut s: Sm83, dst: u32, word: bool, less: bool, lhs: u32, rhs: u32) fails { BodyGap } {
+    let (l, r) = if !less && s.val(lhs) is .Const(_) { (rhs, lhs) } else { (lhs, rhs) }
+    if !word && s.val(r) is .Const(k) {
+        // Moved up by 128, a signed byte leaves its range as an unsigned one does.
+        s.to_a(l, 0)?
+        s.op("xor 128")
+        if k < 128 { s.op("${if less { "sub" } else { "add a," }} $k") } else { s.op("${if less { "add a," } else { "sub" }} ${256 - k}") }
+        s.trap_if("c", "overflow")
+        s.op("xor 128")
+        s.produce(dst)
+        return
+    }
+    if s.acc is .Some(x) && (x == l || x == r) { s.spill(x) }
+    if word {
+        for half in 0..2 {
+            // The other half of the result may be in L, so an operand in HRAM goes by way of H.
+            let t = match s.half(r, half)? { .Some(t) => t, .None => { s.to_a(r, half)?; s.op("ld h, a"); "h" } }
+            s.to_a(l, half)?
+            s.op("${if less { if half == 0 { "sub" } else { "sbc a," } } else if half == 0 { "add a," } else { "adc a," }} $t")
+            s.op(if half == 0 { "ld l, a" } else { "ld h, a" })
+        }
+    } else {
+        s.to_a(l, 0)?
+        let t = s.alu(r)?
+        s.op("${if less { "sub" } else { "add a," }} $t")
+        s.op("ld l, a")
+    }
+    s.sign_carry(l, r, if word { 1 } else { 0 }, .None, .Some(if word { "h" } else { "l" }))?
+    s.trap_if("c", "overflow")
+    if !word { s.op("ld a, l") }
+    s.produce(dst)
+}
+
+/// Calls `name` for bytes in A and L, or words in HL and [hMul].
+priv fn Sm83.routine(mut s: Sm83, name: str, word: bool, lhs: u32, rhs: u32) fails { BodyGap } {
+    if s.acc is .Some(x) && (x == lhs || x == rhs) { s.spill(x) }
+    if word {
+        for half in 0..2 { s.to_a(rhs, half)?; s.op("ldh [hMul + $half], a") }
+        s.to_hl(lhs)?
+    } else {
+        s.to_a(rhs, 0)?; s.op("ld l, a")
+        s.to_a(lhs, 0)?
+    }
+    s.op("call $name")
+}
+
+/// HL = -HL.
+priv fn Sm83.negate_hl(mut s: Sm83) {
+    s.op("xor a"); s.op("sub l"); s.op("ld l, a")
+    s.op("sbc a, a"); s.op("sub h"); s.op("ld h, a")
+}
+
+priv fn Sm83.negate(mut s: Sm83, dst: u32, word: bool, checked: bool, src: u32) fails { BodyGap } {
+    // Only the least number is its own negative.
+    if word {
+        s.to_hl(src)?
+        s.negate_hl()
+        if checked { s.op("ld a, h"); s.op("xor 128"); s.op("or l"); s.trap_if("z", "overflow") }
+    } else {
+        s.to_a(src, 0)?
+        s.op("cpl"); s.op("inc a")
+        if checked { s.op("cp 128"); s.trap_if("z", "overflow") }
+    }
+    s.produce(dst)
+}
+
+/// `dst`, two bytes, = the signed `src`. A negative number has no `u64` here, so it traps on the way to one.
+priv fn Sm83.widen(mut s: Sm83, at: u64, dst: u32, src: u32) fails { BodyGap } {
+    let index = s.types[s.reg_types[dst.to_u64()].to_u64()] is .Scalar { scalar: .U64 }
+    let word = sm_width(s.types, s.reg_types[src.to_u64()])? == 2
+    if s.val(src) is .Const(k) {
+        let low = k & 128 != 0 && !word
+        if index && (low || k > 32767) { fail sm_gap("a negative number as a `u64`") }
+        s.set(dst, .Const(if low { k | 65280 } else { k }))
+        return
+    }
+    s.settle(at, .Some(src), .None)
+    if !index {
+        s.to_a(src, 0)?
+        s.op("ld l, a"); s.op("add a, a"); s.op("sbc a, a"); s.op("ld h, a")
+        s.produce(dst)
+        return
+    }
+    let wide = s.is_word(src)
+    if wide || !word {
+        s.to_a(src, if wide { 1 } else { 0 })?
+        s.op("bit 7, a"); s.trap_if("nz", "overflow")
+    }
+    // A pending result as wide as an index is in HL, so a byte may not wait in A.
+    if !wide && s.val(src) is .Acc { s.spill(src) }
+    s.words[dst.to_u64()] = wide
+    if s.val(src) is .Acc { s.produce(dst) } else { s.set(dst, s.val(src)) }
+}
+
 priv fn Sm83.repeat(mut s: Sm83, n: u64, text: str) { for _ in 0..n { s.op(text.clone()) } }
 
 /// Turns A right by `n`, the short way round.
@@ -935,16 +1079,25 @@ priv fn Sm83.shift_hl(mut s: Sm83, left: bool, n: u64) {
     for _ in 0..n { if left { s.op("add hl, hl") } else { s.op("srl h"); s.op("rr l") } }
 }
 
+/// A, or HL, shifted right by `n` with its sign kept.
+priv fn Sm83.shift_signed(mut s: Sm83, word: bool, n: u64) {
+    if !word { s.repeat(n, "sra a"); return }
+    if n >= 8 { s.op("ld a, h"); s.op("ld l, a"); s.op("add a, a"); s.op("sbc a, a"); s.op("ld h, a"); s.repeat(n - 8, "sra l"); return }
+    for _ in 0..n { s.op("sra h"); s.op("rr l") }
+}
+
 priv fn Sm83.shift(mut s: Sm83, dst: u32, word: bool, op: BirBinOp, lhs: u32, rhs: u32) fails { BodyGap } {
     let left = op is .ShlChecked | .ShlInRange | .ShlWrap
     let turns = op is .RotateLeft | .RotateRight
     let checked = op is .ShlChecked | .ShrChecked
+    let signed = !left && !turns && s.signed(lhs, lhs)
     let bits: u64 = if word { 16 } else { 8 }
     if word && turns { fail sm_gap("16-bit rotation is not supported yet") }
     if s.val(rhs) is .Const(k) {
         if checked && k >= bits { fail sm_gap("constant shift out of range") }
         let n = k & (bits - 1)
-        if word { s.to_hl(lhs)?; s.shift_hl(left, n) }
+        if signed { if word { s.to_hl(lhs)? } else { s.to_a(lhs, 0)? }; s.shift_signed(word, n) }
+        else if word { s.to_hl(lhs)?; s.shift_hl(left, n) }
         else {
             s.to_a(lhs, 0)?
             if turns { s.turn(if op is .RotateRight { n } else { (8 - n) & 7 }) } else { s.shift_a(left, n) }
@@ -969,7 +1122,7 @@ priv fn Sm83.shift(mut s: Sm83, dst: u32, word: bool, op: BirBinOp, lhs: u32, rh
     let (again, done) = (s.label(), s.label())
     s.lines.push(.Jump("z", done))
     s.lines.push(.Label(again))
-    if word { s.shift_hl(left, 1) } else if turns { s.op(if op is .RotateLeft { "rlca" } else { "rrca" }) } else { s.shift_a(left, 1) }
+    if signed { s.shift_signed(word, 1) } else if word { s.shift_hl(left, 1) } else if turns { s.op(if op is .RotateLeft { "rlca" } else { "rrca" }) } else { s.shift_a(left, 1) }
     s.op(if word { "dec a" } else { "dec l" })
     s.lines.push(.Jump("nz", again))
     s.lines.push(.Label(done))
@@ -980,6 +1133,8 @@ priv fn Sm83.shift(mut s: Sm83, dst: u32, word: bool, op: BirBinOp, lhs: u32, rh
 priv fn Sm83.multiply(mut s: Sm83, dst: u32, word: bool, op: BirBinOp, lhs: u32, rhs: u32) fails { BodyGap } {
     let (l, r) = if s.val(lhs) is .Const(_) { (rhs, lhs) } else { (lhs, rhs) }
     let checked = op is .IntMulChecked
+    if checked && s.signed_type(lhs) { s.routine(if word { "sm83_smul16" } else { "sm83_smul8" }, word, lhs, rhs)?; s.produce(dst); return }
+    if op is .IntMulHigh && s.signed_type(lhs) { fail sm_gap("high half of a signed product") }
     if s.val(r) is .Const(k) && !(op is .IntMulHigh) { s.multiply_by(word, checked, l, k)?; s.produce(dst); return }
     if !word || (!s.is_word(l) && !s.is_word(r)) {
         if s.val(r) is .Acc { let t = l; l = r; r = t }
@@ -1050,6 +1205,13 @@ priv fn Sm83.multiply_by(mut s: Sm83, word: bool, checked: bool, r: u32, k: u64)
 priv fn Sm83.divide(mut s: Sm83, dst: u32, word: bool, rest: bool, lhs: u32, rhs: u32) fails { BodyGap } {
     let known: Option<u64> = if s.val(rhs) is .Const(k) { .Some(k) } else { .None }
     if known is .Some(0) { fail sm_gap("division by a constant 0") }
+    if s.signed(lhs, rhs) {
+        s.routine(if word { "sm83_sdiv16" } else { "sm83_sdiv8" }, word, lhs, rhs)?
+        if word && rest { s.op("ldh a, [hMul]"); s.op("ld l, a"); s.op("ldh a, [hMul + 1]"); s.op("ld h, a") }
+        if !word && !rest { s.op("ld a, h") }
+        s.produce(dst)
+        return
+    }
     let single = known is .Some(k) && k & (k - 1) == 0
     // Two bytes divide as bytes, whatever they were widened to.
     if word && (s.is_word(lhs) || s.is_word(rhs)) {
@@ -1127,14 +1289,45 @@ priv fn Sm83.same_word(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fai
 /// Sets flags for `lhs op rhs` and answers the condition that holds when it is true.
 priv fn Sm83.compare(mut s: Sm83, op: BirBinOp, lhs: u32, rhs: u32) -> str fails { BodyGap } {
     let word = s.is_word(lhs) || s.is_word(rhs)
-    let max: u64 = if word { 65535 } else { 255 }
+    let signed = !(op is .Eq | .Ne) && s.signed(lhs, rhs)
+    let max: u64 = if signed { if word { 32767 } else { 127 } } else if word { 65535 } else { 255 }
     let (o, l, r) = (op, lhs, rhs)
     // `x <= k` is `x < k + 1`; any other `<=` or `>` swaps its operands.
     let bump: u64 = 0
-    if o is .Le | .Gt && s.val(r) is .Const(k) && k < max { bump = 1; o = if o is .Le { .Lt } else { .Ge } }
+    if o is .Le | .Gt && s.val(r) is .Const(k) && k != max { bump = 1; o = if o is .Le { .Lt } else { .Ge } }
     if o is .Le | .Gt || (o is .Eq | .Ne && s.val(r) is .Acc && !word) {
         let t = l; l = r; r = t
         o = match o { .Le => .Ge, .Gt => .Lt, same => same }
+    }
+    if signed {
+        let less = if o is .Lt { "c" } else { "nc" }
+        if s.val(r) is .Const(k) {
+            let edge = (k + bump) & (if word { 65535 } else { 255 })
+            // The sign alone answers a compare with 0.
+            if edge == 0 { s.to_a(l, if word { 1 } else { 0 })?; s.op("add a, a"); return less }
+            if !word { s.to_a(l, 0)?; s.op("xor 128"); s.op("cp ${edge ^ 128}"); return less }
+            s.to_hl(l)?
+            s.op("ld a, h"); s.op("xor 128"); s.op("ld h, a")
+            s.op("ld a, l"); s.op("sub ${edge & 255}")
+            s.op("ld a, h"); s.op("sbc a, ${(edge >> 8) ^ 128}")
+            return less
+        }
+        if s.acc is .Some(x) && (x == l || x == r) { s.spill(x) }
+        if word {
+            let held = s.word_operand(l, r)?
+            for half in 0..2 {
+                let t = if held { if half == 0 { "l" } else { "h" } } else { s.half(r, half)? ?? "0" }
+                s.to_a(l, half)?
+                s.op("${if half == 0 { "sub" } else { "sbc a," }} $t")
+            }
+            s.sign_carry(l, r, 1, if held { .Some("h") } else { .None }, .None)?
+        } else {
+            s.to_a(l, 0)?
+            let t = s.alu(r)?
+            s.op("cp $t")
+            s.sign_carry(l, r, 0, if t == "[hl]" { .Some("[hl]") } else { .None }, .None)?
+        }
+        return less
     }
     if word {
         if o is .Eq | .Ne { return s.same_word(o, l, r)? }
@@ -1388,8 +1581,8 @@ priv fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64, 
         .Const { .. } => ()
         .LoadConstDef { dst, def_hash } => match s.defs.lookup(def_hash) {
             .Some(.Scalar(bits)) => {
-                if bits > 65535 { fail sm_gap("a constant past 65535") }
-                s.set(dst, .Const(bits))
+                let .Some(k) = sm_pattern(types, f.reg_types[dst.to_u64()], bits) else { fail sm_gap("a constant past 65535") }
+                s.set(dst, .Const(k))
             }
             .Some(.Table(_)) => s.set(dst, .Table(def_hash))
             _ => fail sm_gap("constant def $def_hash")
@@ -1405,9 +1598,14 @@ priv fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64, 
                 s.produce(dst)
                 return
             }
-            // What a `u64` keeps is all a `u16` holds.
-            if !(kind is .IntExtendUnsigned) && !(kind is .IntTrunc && types[dst_ty.to_u64()] is .Scalar { scalar: .U16 }) { fail sm_gap("cast") }
+            if kind is .IntExtendSigned { let _ = sm_width(types, dst_ty)?; s.widen(at, dst, src)?; return }
+            // What a `u64` keeps is all a `u16` or an `i16` holds.
+            if !(kind is .IntExtendUnsigned | .IntTrunc | .Bitcast) || sm_width(types, dst_ty)? > 2 || sm_width(types, f.reg_types[src.to_u64()])? == 0 { fail sm_gap("cast") }
             let v = s.val(src)
+            if v is .Acc && s.words[src.to_u64()] == s.words[dst.to_u64()] {
+                s.settle(at, .Some(src), .None)
+                if s.val(src) is .Acc { s.produce(dst); return }
+            }
             if v is .Acc { s.settle(at, .None, .None); v = s.val(src) }
             if v is .Acc { fail sm_gap("widened result") }
             s.set(dst, v)
@@ -1427,6 +1625,11 @@ priv fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64, 
         }
         .ExtractField { dst, base_ty, base, field_idx } => s.extract(f, at, dst, base_ty, base, field_idx)?
         .Unary { dst, ty, op, src } => {
+            if op is .IntNegChecked | .IntNegWrap | .IntNegNoWrap {
+                s.settle(at, .Some(src), .None)
+                s.negate(dst, sm_width(types, ty)? == 2, op is .IntNegChecked, src)?
+                return
+            }
             if !(op is .BoolNot | .BitNot) || types[ty.to_u64()] is .Scalar { scalar: .U64 } { fail sm_gap("unary operator") }
             s.settle(at, .Some(src), .None)
             if sm_width(types, ty)? == 2 {
@@ -1439,7 +1642,8 @@ priv fn Sm83.inst(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64, 
         .Binary { dst, operand_ty, op: written, lhs, rhs } => {
             let op = written
             if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
-                if s.last[dst.to_u64()] != insts.len() || s.stored[dst.to_u64()] {
+                let branches = f.blocks[b].term is .Branch { cond, .. } && cond == dst
+                if !branches || s.stored[dst.to_u64()] {
                     s.settle(at, .Some(lhs), .Some(rhs))
                     let cond = s.compare(op, lhs, rhs)?
                     let done = s.label()
@@ -1695,7 +1899,10 @@ priv fn Sm83.block(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64)
     match f.blocks[b].term {
         .Branch { cond, .. } => match s.val(cond) {
             .Cmp(op, l, r) => {
-                if s.val(l) is .Const(x) && s.val(r) is .Const(y) {
+                if s.val(l) is .Const(p) && s.val(r) is .Const(q) {
+                    // Signed numbers are in order once moved up by half their range.
+                    let top: u64 = if !s.signed(l, r) { 0 } else if s.is_word(l) || s.is_word(r) { 32768 } else { 128 }
+                    let (x, y) = (p ^ top, q ^ top)
                     let holds = match op { .Eq => x == y, .Ne => x != y, .Lt => x < y, .Le => x <= y, .Gt => x > y, _ => x >= y }
                     return .Some(if holds { "always" } else { "never" })
                 }
@@ -1754,8 +1961,8 @@ pub fn sm83_handler(bit: u64, to: SmCallee, saves_mul: bool) -> str fails { Body
 pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, structs: Vec<UnitStructDef>, name: str, base: u64, move defs: Map<u32, SmDef>) -> (str, SmCallee) fails { BodyGap } {
     if f.fails is .Some(_) { fail sm_gap("a fails clause") }
     let n_regs = f.reg_types.len()
-    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), stored: Vec.filled(n_regs, false), acc: .None, cells: 0, named: 0, now: 0, skip: false, labels: 0, defs, writes: [false, false, false, false], live: [], symbols: [], handlers: [], types: types.clone(), structs: structs.clone(), lent: [], mems: [], made: [], kept: Vec.filled(n_regs, Option<SmVal>.None), asides: [], held: .None }
-    for r in 0..n_regs { s.words.push(types[f.reg_types[r].to_u64()] is .Scalar { scalar: .U16 | .U64 }) }
+    let s = Sm83 { name: name.clone(), lines: [], homes: [], words: [], vals: Vec.filled(n_regs, SmVal.Unset), last: Vec.filled(n_regs, 0u64), stored: Vec.filled(n_regs, false), acc: .None, cells: 0, named: 0, now: 0, skip: false, labels: 0, defs, writes: [false, false, false, false], live: [], symbols: [], handlers: [], types: types.clone(), structs: structs.clone(), reg_types: f.reg_types.clone(), lent: [], mems: [], made: [], kept: Vec.filled(n_regs, Option<SmVal>.None), asides: [], held: .None }
+    for r in 0..n_regs { s.words.push(types[f.reg_types[r].to_u64()] is .Scalar { scalar: .U16 | .I16 | .U64 }) }
     // A register belongs to the block that defines it, except a constant, which is good anywhere.
     let owner: Vec<Option<u64>> = Vec.filled(n_regs, Option<u64>.None)
     let crosses: Vec<bool> = Vec.filled(n_regs, false)
@@ -1764,7 +1971,7 @@ pub fn sm83_function(f: BirFunction, types: Vec<BirTypeNode>, structs: Vec<UnitS
         for i in 0..insts.len() {
             if insts[i].op is .Const { dst, value } {
                 s.set(dst, match value { .Unit => .Unit, .Bool { value: v } => .Const(if v { 1 } else { 0 }), // One too big has no value here, so using it is refused.
-                    .Scalar { bits, .. } => if bits > 65535 { .Unset } else { .Const(bits) } })
+                    .Scalar { bits, .. } => if sm_pattern(types, f.reg_types[dst.to_u64()], bits) is .Some(k) { .Const(k) } else { .Unset } })
                 continue
             }
             let ids = local_operands(insts[i].op)

@@ -448,7 +448,8 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion" {
         let over = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) / 100u8) + Hw.peek(0xff43u16) % Hw.peek(0xff45u16) } }\n"
         let times = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) * Hw.peek(0xff45u16)) >> (Hw.peek(0xff43u16) * 5u8) } }\n"
         let foes = "@derive(Copy)\nstruct Pos { x: u8, y: u8 }\n@derive(Copy)\nstruct Foe { at: Pos, score: u16, alive: bool }\nconst BOSS: Foe = Foe { score: 300, alive: true, at: Pos { x: 7, y: 9 } }\nfn step(mut f: Foe, by: u8) { if !f.alive { f.at.x += by } }\nfn foe(x: u8) -> Foe { Foe { at: Pos { x, y: 2 }, score: 9, alive: false } }\nfn main() -> u8 { provide { Hw } {\n    let fs: [Foe; 8] = [foe(Hw.peek(0xff44u16)); 8]\n    fs[3] = BOSS\n    let n: u64 = 3\n    for i in 0..8 { step(mut fs[i], 2u8); fs[i].at.y += 1; if fs[i].alive { n = n + i } }\n    fs[n].at.y } }\n"
-        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("foes", foes, ""), ("again", again, "recursion"), ("over", over, "")] {
+        let signed = "const V: [i8; 2] = [-5i8, 3]\nconst W: [i16; 1] = [-300i16]\nfn f(a: i8, b: i8) -> bool { a * b / 3i8 < a - b }\nfn g(a: i16) -> i16 { -a >> 2i16 }\nfn main() -> u8 { provide { Hw } {\n    if f(V[0], V[1]) && g(W[0]) >= 0i16 { Hw.poke(0xff47u16, 1u8) }\n    0u8 } }\n"
+        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("foes", foes, ""), ("signed", signed, ""), ("again", again, "recursion"), ("over", over, "")] {
             let root = "$dir/$name"
             tgt_lib_app(root, ["gb_peek", "gb_poke"], [("main.blood", "$hw$body")])?
             let cmd = Command.Build { entry: "app.main", out: "$root/a.gb", emit_ir: true, target: "gameboy" }
@@ -474,6 +475,15 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion" {
                 assert asm.contains("call f_app_app_step") && asm.contains("sbc a, 0\n    jp nc, sm83_trap_bounds")
                 // A field changed in place is written where it was read.
                 assert asm.contains("ld a, [hl]\n    add a, 1\n    jp c, sm83_trap_overflow\n    ld [hl], a\n")
+                continue
+            }
+            if name == "signed" {
+                assert asm.contains(": db 251, 3\n") && asm.contains(": db 212, 254\n")
+                // A signed routine brings the unsigned one it calls.
+                assert asm.contains("call sm83_smul8") && asm.contains("sm83_smul8::") && asm.contains("sm83_mul8::")
+                assert asm.contains("call sm83_sdiv8") && asm.contains("sm83_sdiv8::") && asm.contains("sm83_div8::")
+                // A shift right keeps the sign.
+                assert asm.contains("sra h\n    rr l\n    sra h\n    rr l\n")
                 continue
             }
             if name == "over" {

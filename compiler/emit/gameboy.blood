@@ -38,6 +38,22 @@ priv const GAMEBOY_DIV8: str = "SECTION \"sm83_div8\", ROM0\nsm83_div8::\n    in
 /// eight steps do, with the rest in HL. A smaller one divides DE a byte at a time, with the rest in A.
 priv const GAMEBOY_DIV16: str = "SECTION \"sm83_div16\", ROM0\nsm83_div16::\n    push bc\n    push de\n    ld d, h\n    ld e, l\n    ldh a, [hMul]\n    ld c, a\n    ldh a, [hMul + 1]\n    ld b, a\n    or a\n    jp z, .byte\n    ld l, d\n    ld h, 0\nREPT 8\n    sla e\n    rl l\n    rl h\n    ld a, l\n    sub c\n    ld d, a\n    ld a, h\n    sbc a, b\n    jr c, :+\n    ld h, a\n    ld l, d\n    inc e\n:\nENDR\n    ld d, 0\n    jp .done\n.byte\n    or c\n    jp z, sm83_trap_division\n    ld a, d\n    cp c\n    jr c, .small\n    xor a\nREPT 8\n    sla d\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc d\n:\nENDR\n    jr .low\n.small\n    ld d, 0\n.low\nREPT 8\n    sla e\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc e\n:\nENDR\n    ld l, a\n    ld h, 0\n.done\n    ld a, l\n    ldh [hMul], a\n    ld a, h\n    ldh [hMul + 1], a\n    ld h, d\n    ld l, e\n    pop de\n    pop bc\n    ret\n"
 
+/// A = A * L, signed: the product of the sizes, which must fit, with the sign put back.
+priv const GAMEBOY_SMUL8: str = "SECTION \"sm83_smul8\", ROM0\nsm83_smul8::\n    push bc\n    ld b, a\n    xor l\n    ld c, a\n    bit 7, l\n    jr z, :+\n    xor a\n    sub l\n    ld l, a\n:\n    ld a, b\n    bit 7, a\n    jr z, :+\n    cpl\n    inc a\n:\n    call sm83_mul8\n    ld a, h\n    or a\n    jp nz, sm83_trap_overflow\n    ld a, l\n    bit 7, c\n    pop bc\n    jr nz, .negative\n    cp 128\n    jp nc, sm83_trap_overflow\n    ret\n.negative\n    cp 129\n    jp nc, sm83_trap_overflow\n    cpl\n    inc a\n    ret\n"
+
+/// H = A / L and A = A % L, signed: toward zero, and the rest has the sign of A. Only -128 / -1 has a
+/// quotient that does not fit.
+priv const GAMEBOY_SDIV8: str = "SECTION \"sm83_sdiv8\", ROM0\nsm83_sdiv8::\n    push bc\n    ld b, a\n    xor l\n    ld c, a\n    bit 7, l\n    jr z, :+\n    xor a\n    sub l\n    ld l, a\n:\n    ld a, b\n    bit 7, a\n    jr z, :+\n    cpl\n    inc a\n:\n    call sm83_div8\n    bit 7, b\n    jr z, :+\n    cpl\n    inc a\n:\n    ld l, a\n    ld a, h\n    bit 7, c\n    jr nz, .negative\n    cp 128\n    jp nc, sm83_trap_overflow\n    jr .done\n.negative\n    cpl\n    inc a\n.done\n    ld h, a\n    ld a, l\n    pop bc\n    ret\n"
+
+/// B = the sign of HL * [hMul] in bit 7 and C = that of HL, and both sizes in their places.
+priv const GAMEBOY_SIZES: str = "SECTION \"sm83_sizes\", ROM0\nsm83_sizes::\n    ld c, h\n    ldh a, [hMul + 1]\n    xor h\n    ld b, a\n    bit 7, h\n    call nz, sm83_negate\n    ldh a, [hMul + 1]\n    bit 7, a\n    ret z\nsm83_negate_mul::\n    push hl\n    ldh a, [hMul]\n    ld l, a\n    ldh a, [hMul + 1]\n    ld h, a\n    call sm83_negate\n    ld a, l\n    ldh [hMul], a\n    ld a, h\n    ldh [hMul + 1], a\n    pop hl\n    ret\nsm83_negate:\n    xor a\n    sub l\n    ld l, a\n    sbc a, a\n    sub h\n    ld h, a\n    ret\nsm83_sign::\n    bit 7, b\n    jr nz, .negative\n    bit 7, h\n    ret z\n    jp sm83_trap_overflow\n.negative\n    call sm83_negate\n    bit 7, h\n    ret nz\n    ld a, h\n    or l\n    ret z\n    jp sm83_trap_overflow\n"
+
+/// HL = HL * [hMul], signed.
+priv const GAMEBOY_SMUL16: str = "SECTION \"sm83_smul16\", ROM0\nsm83_smul16::\n    push bc\n    call sm83_sizes\n    call sm83_mul16_checked\n    call sm83_sign\n    pop bc\n    ret\n"
+
+/// HL = HL / [hMul] and [hMul] = HL % [hMul], signed as the bytes are.
+priv const GAMEBOY_SDIV16: str = "SECTION \"sm83_sdiv16\", ROM0\nsm83_sdiv16::\n    push bc\n    call sm83_sizes\n    call sm83_div16\n    bit 7, c\n    call nz, sm83_negate_mul\n    call sm83_sign\n    pop bc\n    ret\n"
+
 /// Copies bytes from HL to DE, first to last: C of them, or 256 for 0, and 256 more for each B past 1.
 priv const GAMEBOY_COPY: str = "SECTION \"sm83_copy\", ROM0\nsm83_copy::\n    ld a, [hl+]\n    ld [de], a\n    inc de\n    dec c\n    jr nz, sm83_copy\n    dec b\n    jr nz, sm83_copy\n    ret\n"
 
@@ -90,9 +106,9 @@ priv fn gameboy_bytes(c: blood.Baked, at: u32, input: compiler.UnitInput, ty: u3
         .Unit => true
         .Bool { value } => { out.push(if value { 1 } else { 0 }); true }
         .Scalar { scalar, bits } => {
-            if !(scalar is .U8 | .U16 | .U64) || bits > 65535 { return false }
+            if !(scalar is .U8 | .I8 | .U16 | .I16 | .U64) || (scalar is .U64 && bits > 65535) { return false }
             out.push((bits & 255).to_u8())
-            if !(scalar is .U8) { out.push((bits >> 8).to_u8()) }
+            if !(scalar is .U8 | .I8) { out.push((bits >> 8 & 255).to_u8()) }
             true
         }
         .Array { items } => {
@@ -236,12 +252,18 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     if l.cells > 0 { out.push("SECTION \"cells\", HRAM[$$ff80]\n    ds ${l.cells}\n") }
     if l.text.contains("sm83_wait") { out.push(GAMEBOY_WAIT) }
     if l.text.contains("sm83_copy") { out.push(GAMEBOY_COPY) }
-    if l.text.contains("sm83_mul8") { out.push(GAMEBOY_MUL8) }
-    if l.text.contains("sm83_div8") { out.push(GAMEBOY_DIV8) }
-    if l.text.contains("sm83_div16") { out.push(GAMEBOY_DIV16) }
+    // A signed routine is the unsigned one between two looks at the signs.
+    let routines = l.text.clone()
+    for (name, body, calls) in [("sm83_smul8", GAMEBOY_SMUL8, "sm83_mul8"), ("sm83_sdiv8", GAMEBOY_SDIV8, "sm83_div8"), ("sm83_smul16", GAMEBOY_SMUL16, "sm83_mul16_checked\n"), ("sm83_sdiv16", GAMEBOY_SDIV16, "sm83_div16")] {
+        if l.text.contains(name) { out.push(body); routines.push(calls) }
+    }
+    if l.text.contains("sm83_smul16") || l.text.contains("sm83_sdiv16") { out.push(GAMEBOY_SIZES) }
+    for (name, body) in [("sm83_mul8", GAMEBOY_MUL8), ("sm83_div8", GAMEBOY_DIV8), ("sm83_div16", GAMEBOY_DIV16)] {
+        if routines.contains(name) { out.push(body) }
+    }
     if l.text.contains("[hMul") { out.push("SECTION \"mul\", HRAM\nhMul: ds 2\n") }
     for (name, check) in [("sm83_mul16", ""), ("sm83_mul16_checked", "    jp c, sm83_trap_overflow\n")] {
-        if l.text.contains("$name\n") { out.push(GAMEBOY_MUL16.replace("NAME", name).replace("CHECK", check)) }
+        if routines.contains("$name\n") { out.push(GAMEBOY_MUL16.replace("NAME", name).replace("CHECK", check)) }
     }
     let used = blood.sorted<str>(l.used.keys_view())
     for sym in used {
