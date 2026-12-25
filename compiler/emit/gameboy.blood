@@ -12,8 +12,9 @@ pub const GAMEBOY_CHECKED_AS: str = "wasm32-unknown-unknown"
 @derive(Copy)
 pub struct GameboyReport { pub functions: u64, pub constants: u64 }
 
-/// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow, 2 for bounds and 3 for a shift count.
-priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    xor a\n    ldh [hTrap], a\n    ldh [hRan], a\n    call ENTRY\nfinish::\n    di\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\n    jr sm83_trap\nsm83_trap_shift::\n    ld a, 3\nsm83_trap:\n    di\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\nhRan: ds 1\n"
+/// Start-up, and where a failed check ends: `hTrap` holds 1 for overflow, 2 for bounds, 3 for
+/// a shift count and 4 for a division by zero.
+priv const GAMEBOY_START: str = "SECTION \"entry\", ROM0[$$100]\n    nop\n    jp main\n    ds $$150 - @, 0\nSECTION \"main\", ROM0[$$150]\nmain::\n    di\n    ld sp, $$e000\n    xor a\n    ldh [hTrap], a\n    ldh [hRan], a\n    call ENTRY\nfinish::\n    di\n    jr finish\nsm83_trap_overflow::\n    ld a, 1\n    jr sm83_trap\nsm83_trap_bounds::\n    ld a, 2\n    jr sm83_trap\nsm83_trap_shift::\n    ld a, 3\n    jr sm83_trap\nsm83_trap_division::\n    ld a, 4\nsm83_trap:\n    di\n    ldh [hTrap], a\ntrapped::\n    jr trapped\nSECTION \"trap\", HRAM\nhTrap:: ds 1\nhRan: ds 1\n"
 
 /// High RAM less `hTrap`, `hRan` and `hMul`.
 priv const GAMEBOY_CELLS: u64 = 123
@@ -28,6 +29,14 @@ priv const GAMEBOY_MUL8: str = "SECTION \"sm83_mul8\", ROM0\nsm83_mul8::\n    pu
 /// HL = HL * [hMul], from the top bit down, so a sum past 16 bits means the product is too. CHECK
 /// stands for what follows each sum. A multiplier below 256 skips its high byte.
 priv const GAMEBOY_MUL16: str = "SECTION \"NAME\", ROM0\nNAME::\n    push bc\n    ld b, h\n    ld c, l\n    ld hl, 0\n    ldh a, [hMul + 1]\n    or a\n    jr z, .low\nREPT 8\n    add hl, hl\nCHECK    add a, a\n    jr nc, :+\n    add hl, bc\nCHECK:\nENDR\n.low\n    ldh a, [hMul]\nREPT 8\n    add hl, hl\nCHECK    add a, a\n    jr nc, :+\n    add hl, bc\nCHECK:\nENDR\n    pop bc\n    ret\n"
+
+/// H = A / L and A = A % L. H gives up its top bit for each bit of the quotient that comes in below.
+/// The rest can reach nine bits, and then the divisor always goes in.
+priv const GAMEBOY_DIV8: str = "SECTION \"sm83_div8\", ROM0\nsm83_div8::\n    inc l\n    dec l\n    jp z, sm83_trap_division\n    ld h, a\n    xor a\nREPT 8\n    sla h\n    rla\n    jr c, :+\n    cp l\n    jr c, :++\n:\n    sub l\n    inc h\n:\nENDR\n    ret\n"
+
+/// HL = HL / [hMul] and [hMul] = HL % [hMul]. A divisor of 256 or more leaves a quotient of one byte, so
+/// eight steps do, with the rest in HL. A smaller one divides DE a byte at a time, with the rest in A.
+priv const GAMEBOY_DIV16: str = "SECTION \"sm83_div16\", ROM0\nsm83_div16::\n    push bc\n    push de\n    ld d, h\n    ld e, l\n    ldh a, [hMul]\n    ld c, a\n    ldh a, [hMul + 1]\n    ld b, a\n    or a\n    jp z, .byte\n    ld l, d\n    ld h, 0\nREPT 8\n    sla e\n    rl l\n    rl h\n    ld a, l\n    sub c\n    ld d, a\n    ld a, h\n    sbc a, b\n    jr c, :+\n    ld h, a\n    ld l, d\n    inc e\n:\nENDR\n    ld d, 0\n    jp .done\n.byte\n    or c\n    jp z, sm83_trap_division\n    ld a, d\n    cp c\n    jr c, .small\n    xor a\nREPT 8\n    sla d\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc d\n:\nENDR\n    jr .low\n.small\n    ld d, 0\n.low\nREPT 8\n    sla e\n    rla\n    jr c, :+\n    cp c\n    jr c, :++\n:\n    sub c\n    inc e\n:\nENDR\n    ld l, a\n    ld h, 0\n.done\n    ld a, l\n    ldh [hMul], a\n    ld a, h\n    ldh [hMul + 1], a\n    ld h, d\n    ld l, e\n    pop de\n    pop bc\n    ret\n"
 
 @derive(Eq, Copy)
 priv enum GameboyVisit { New, Open, Done }
@@ -194,6 +203,8 @@ pub fn gameboy_assembly(move prog: blood.query.ClosedBundle, emitter: compiler.U
     if l.cells > 0 { out.push("SECTION \"cells\", HRAM[$$ff80]\n    ds ${l.cells}\n") }
     if l.text.contains("sm83_wait") { out.push(GAMEBOY_WAIT) }
     if l.text.contains("sm83_mul8") { out.push(GAMEBOY_MUL8) }
+    if l.text.contains("sm83_div8") { out.push(GAMEBOY_DIV8) }
+    if l.text.contains("sm83_div16") { out.push(GAMEBOY_DIV16) }
     if l.text.contains("[hMul") { out.push("SECTION \"mul\", HRAM\nhMul: ds 2\n") }
     for (name, check) in [("sm83_mul16", ""), ("sm83_mul16_checked", "    jp c, sm83_trap_overflow\n")] {
         if l.text.contains("$name\n") { out.push(GAMEBOY_MUL16.replace("NAME", name).replace("CHECK", check)) }

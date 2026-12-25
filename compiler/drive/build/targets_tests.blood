@@ -438,16 +438,16 @@ test "K2 --emit-ir answers Windows cross targets with a manifest, every shard an
     }
 }
 
-test "K2 --target gameboy lowers what main reaches and refuses recursion and division" {
+test "K2 --target gameboy lowers what main reaches and refuses recursion" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-gameboy")?
         defer { std.os.remove_all(dir) ?? () }
         let hw = "namespace app;\npub extern service Hw {\n    fn peek(at: u16) -> u8 = \"gb_peek\";\n    fn poke(at: u16, v: u8) = \"gb_poke\";\n}\n"
         let ok = "const T: [u8; 3] = [7u8, 8, 9]\nfn pick(t: [u8; 3], n: u8) -> u8 { t[1] + n }\nfn take(a: u8, b: u8) -> u8 { a - b }\nfn turn(a: u8, b: u8) -> u8 { take(b, a) }\nfn main() -> u8 { provide { Hw } { Hw.poke(0xff47u16, pick(T, Hw.peek(0xff44u16)))\n    Hw.poke(0xff00u16, 32u8)\n    turn(Hw.peek(0xff00u16), 1u8) } }\n"
         let again = "fn a(n: u8) -> u8 {\n    if n == 0 { return 0 }\n    a(n - 1)\n}\nfn main() -> u8 { provide { Hw } { a(Hw.peek(0xff44u16)) } }\n"
-        let over = "fn main() -> u8 { provide { Hw } { Hw.peek(0xff44u16) / 3u8 } }\n"
+        let over = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) / 100u8) + Hw.peek(0xff43u16) % Hw.peek(0xff45u16) } }\n"
         let times = "fn main() -> u8 { provide { Hw } { (Hw.peek(0xff44u16) * Hw.peek(0xff45u16)) >> (Hw.peek(0xff43u16) * 5u8) } }\n"
-        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("again", again, "recursion"), ("over", over, "division")] {
+        for (name, body, want) in [("ok", ok, ""), ("times", times, ""), ("again", again, "recursion"), ("over", over, "")] {
             let root = "$dir/$name"
             tgt_lib_app(root, ["gb_peek", "gb_poke"], [("main.blood", "$hw$body")])?
             let cmd = Command.Build { entry: "app.main", out: "$root/a.gb", emit_ir: true, target: "gameboy" }
@@ -466,7 +466,13 @@ test "K2 --target gameboy lowers what main reaches and refuses recursion and div
                 assert asm.contains("cp 52\n    jp nc, sm83_trap_overflow") && asm.contains("cp 8\n    jp nc, sm83_trap_shift")
                 continue
             }
-            assert !asm.contains("sm83_mul")
+            if name == "over" {
+                // A byte holds one or two hundreds, so two steps do; an unknown divisor needs the routine.
+                assert asm.contains("cp 200\n") && asm.contains("cp 100\n") && !asm.contains("cp 50\n")
+                assert asm.contains("call sm83_div8") && asm.contains("sm83_div8::") && !asm.contains("sm83_div16")
+                continue
+            }
+            assert !asm.contains("sm83_mul") && !asm.contains("sm83_div")
             assert asm.contains("call f_app_app_pick") && asm.contains("db 7, 8, 9")
             assert asm.contains("ldh a, [65348]") && asm.contains("jp c, sm83_trap_overflow")
             // A hardware register is read even right after it is written.

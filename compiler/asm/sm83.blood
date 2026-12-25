@@ -1,6 +1,6 @@
 /// Experimental BIR -> SM83 (Game Boy) lowering, written as RGBDS assembly.
 ///
-/// One function at a time: `u8`/`u16` locals, fixed `[u8; N]` arrays, loops, compares, products, shifts
+/// One function at a time: `u8`/`u16` locals, fixed `[u8; N]` arrays, loops, compares, arithmetic, shifts
 /// and calls. Locals live in BC and DE, most used first, then in HRAM; A and HL are scratch. A `u64` exists only as
 /// a zero-extended `u8`/`u16` used as an index. Anything else is a `BodyGap`, never wrong code.
 ///
@@ -367,7 +367,8 @@ fn Sm83.binary(mut s: Sm83, dst: u32, width: u64, op: BirBinOp, lhs: u32, rhs: u
         .BitOr => ("or", "or", false)
         .BitXor => ("xor", "xor", false)
         .IntMulChecked | .IntMulWrap | .IntMulNoWrap | .IntMulHigh => { s.multiply(dst, word, op, lhs, rhs)?; return }
-        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => fail sm_gap("division is not supported yet")
+        .IntDivChecked | .IntDivNonZero => { s.divide(dst, word, false, lhs, rhs)?; return }
+        .IntRemChecked | .IntRemNonZero => { s.divide(dst, word, true, lhs, rhs)?; return }
         .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange | .ShlWrap | .ShrWrap | .RotateLeft | .RotateRight => { s.shift(dst, word, op, lhs, rhs)?; return }
         _ => fail sm_gap("binary operator")
     }
@@ -553,6 +554,76 @@ priv fn Sm83.multiply_by(mut s: Sm83, word: bool, checked: bool, r: u32, k: u64)
         if (k >> top.to_u32()) & 1 != 0 { s.op("add hl, ${sm_pair_name(pair ?? 1)}") }
     }
     if pair is .None { s.op("pop de") }
+}
+
+/// `lhs / rhs`, or `lhs % rhs` with `rest`. `sm83_div8` is H = A / L and A = A % L; `sm83_div16` is
+/// HL = HL / [hMul] and [hMul] = HL % [hMul]. Both keep BC and DE, and trap when the divisor is 0.
+priv fn Sm83.divide(mut s: Sm83, dst: u32, word: bool, rest: bool, lhs: u32, rhs: u32) fails { BodyGap } {
+    let known: Option<u64> = if s.val(rhs) is .Const(k) { .Some(k) } else { .None }
+    if known is .Some(0) { fail sm_gap("division by a constant 0") }
+    let single = known is .Some(k) && k & (k - 1) == 0
+    // Two bytes divide as bytes, whatever they were widened to.
+    if word && (s.is_word(lhs) || s.is_word(rhs)) {
+        if known is .Some(k) && single {
+            s.to_hl(lhs)?
+            if rest {
+                for half in 0..2 {
+                    let mask = ((k - 1) >> (half * 8).to_u32()) & 255
+                    let d = if half == 0 { "l" } else { "h" }
+                    if mask == 0 { s.op("ld $d, 0") } else if mask != 255 { s.op("ld a, $d"); s.op("and $mask"); s.op("ld $d, a") }
+                }
+            } else {
+                let n: u64 = 0
+                while (k >> n.to_u32()) != 1 { n += 1 }
+                s.shift_hl(false, n)
+            }
+            s.produce(dst)
+            return
+        }
+        for half in 0..2 { s.to_a(rhs, half)?; s.op("ldh [hMul + $half], a") }
+        s.to_hl(lhs)?
+        s.op("call sm83_div16")
+        if rest { s.op("ldh a, [hMul]"); s.op("ld l, a"); s.op("ldh a, [hMul + 1]"); s.op("ld h, a") }
+        s.produce(dst)
+        return
+    }
+    // Where the answer is: A, H or L.
+    let from = "a"
+    if known is .Some(k) {
+        s.to_a(lhs, 0)?
+        let top: u64 = 0
+        while (k << (top + 1).to_u32()) <= 255 { top += 1 }
+        if single {
+            let n: u64 = 0
+            while (k >> n.to_u32()) != 1 { n += 1 }
+            if rest { s.op("and ${k - 1}") } else { s.shift_a(false, n) }
+        } else {
+            // One step for each bit the quotient can have.
+            if !rest { s.op("ld l, 0"); from = "l" }
+            for i in 0..top + 1 {
+                let bit = top - i
+                let over = s.label()
+                s.op("cp ${k << bit.to_u32()}")
+                s.lines.push(.Jump("c", over))
+                s.op("sub ${k << bit.to_u32()}")
+                if !rest { s.op("set $bit, l") }
+                s.lines.push(.Label(over))
+            }
+        }
+    } else {
+        if s.val(rhs) is .Acc { s.op("ld l, a"); if lhs != rhs { s.to_a(lhs, 0)? } }
+        else if s.half(rhs, 0)? is .Some(t) { s.op("ld l, $t"); s.to_a(lhs, 0)? }
+        else {
+            let held = s.val(lhs) is .Acc
+            if held { s.op("ld h, a") }
+            s.to_a(rhs, 0)?; s.op("ld l, a")
+            if held { s.op("ld a, h") } else { s.to_a(lhs, 0)? }
+        }
+        s.op("call sm83_div8")
+        if !rest { from = "h" }
+    }
+    if word { if from != "l" { s.op("ld l, $from") }; s.op("ld h, 0") } else if from != "a" { s.op("ld a, $from") }
+    s.produce(dst)
 }
 
 /// Z when two words are equal: HL holds their difference's bits.
@@ -1107,7 +1178,7 @@ fn Sm83.block(mut s: Sm83, f: BirFunction, types: Vec<BirTypeNode>, b: u64) -> O
             .None
         }
         .Trap { kind, .. } => {
-            s.op(match kind { .IntegerOverflow => "jp sm83_trap_overflow", .BoundsCheck => "jp sm83_trap_bounds", .ShiftOutOfBounds => "jp sm83_trap_shift", _ => fail sm_gap("trap kind") })
+            s.op(match kind { .IntegerOverflow => "jp sm83_trap_overflow", .BoundsCheck => "jp sm83_trap_bounds", .ShiftOutOfBounds => "jp sm83_trap_shift", .DivisionByZero => "jp sm83_trap_division", _ => fail sm_gap("trap kind") })
             .None
         }
         _ => .None
